@@ -25,6 +25,7 @@ using PlatformView           = UIView;
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 namespace
@@ -165,6 +166,7 @@ namespace
             UiThread::call([this] {
                 closeEditorOnUi();
                 detachOnUi();
+                _viewControllerKept = nil;
                 if (_allocated) [_au deallocateRenderResources];
                 _au = nil;
             });
@@ -403,15 +405,10 @@ namespace
                 _embedParent = (__bridge PlatformView*)parentView;
                 _attached.store(true, std::memory_order_release);
 
-                auto alive = _alive;
                 const uint64_t generation = ++_embedGeneration;
-                [_au requestViewControllerWithCompletionHandler:^(AUViewControllerBase* vc) {
-                    auto embed = [this, alive, generation, vc] {
-                        if (*alive && generation == _embedGeneration) embedInto(vc);
-                    };
-                    if (pthread_main_np()) embed();
-                    else                   UiThread::post(embed);
-                }];
+                withViewController([this, generation](PlatformViewController* vc) {
+                    if (generation == _embedGeneration) embedInto(vc);
+                });
             });
             return true;
         }
@@ -654,9 +651,25 @@ namespace
             return vc;
         }
 
+        // A v2 bridge (sforzando) answers a second request with nil, so the first one is kept for good
+        void withViewController(std::function<void(PlatformViewController*)> use)
+        {
+            if (_viewControllerKept) { use(_viewControllerKept); return; }
+
+            auto alive = _alive;
+            [_au requestViewControllerWithCompletionHandler:^(AUViewControllerBase* vc) {
+                auto keep = [this, alive, vc, use] {
+                    if (!*alive) return;
+                    if (!_viewControllerKept) _viewControllerKept = withFallback(vc);
+                    use(_viewControllerKept);
+                };
+                if (pthread_main_np()) keep();
+                else                   UiThread::post(keep);
+            }];
+        }
+
         void embedInto(PlatformViewController* vc)
         {
-            vc = withFallback(vc);
             if (!vc || !_embedParent) { detachOnUi(); return; }
 
             _embedded = vc;
@@ -697,21 +710,15 @@ namespace
             _editorOpen.store(true, std::memory_order_release);
 
             const uint64_t generation = ++_editorGeneration;
-            [_au requestViewControllerWithCompletionHandler:^(AUViewControllerBase* vc) {
-                auto embed = [this, alive, generation, vc] {
-                    if (*alive && generation == _editorGeneration) embedView(vc);
-                };
-                if (pthread_main_np()) embed();
-                else                   UiThread::post(embed);
-            }];
+            withViewController([this, generation](PlatformViewController* vc) {
+                if (generation == _editorGeneration) embedView(vc);
+            });
             return true;
         }
 
         void embedView(NSViewController* vc)
         {
             if (!_window) return;
-
-            vc = withFallback(vc);
             if (!vc) { closeEditorOnUi(); return; }
 
             _viewController = vc;
@@ -722,12 +729,14 @@ namespace
             if (size.width < 1 || size.height < 1) size = view.fittingSize;
             if (size.width < 1 || size.height < 1) size = NSMakeSize(400, 300);
 
+            // window first: sized after addSubview, the autoresizing view would grow by the difference
+            _window->setContentSize(static_cast<int>(size.width), static_cast<int>(size.height));
+
             NSView* content = (__bridge NSView*)_window->parentHandle();
             view.frame = NSMakeRect(0, 0, size.width, size.height);
             view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
             [content addSubview:view];
 
-            _window->setContentSize(static_cast<int>(size.width), static_cast<int>(size.height));
             _window->show();
         }
 
@@ -781,6 +790,7 @@ namespace
         std::atomic<bool>                  _editorOpen { false };
         uint64_t                           _editorGeneration = 0;
 
+        PlatformViewController*            _viewControllerKept = nil;
         PlatformViewController*            _embedded    = nil;
         PlatformView*                      _embedParent = nil;
         std::atomic<bool>                  _attached { false };

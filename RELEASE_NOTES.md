@@ -1,3 +1,9 @@
+## OwnAudioVst 2.1.2
+
+### Fixes
+- **macOS: an AudioUnit editor opens again after it was closed.** Some AudioUnits (an AUv2 behind Apple's bridge, e.g. Plogue sforzando) hand out their view controller only once and answer a second request with nil; the editor then came back as an empty 1-pixel window. The view controller is now kept for the life of the plugin and reused, for the editor window and the embedded view alike.
+- **macOS: the AudioUnit editor no longer grows on every reopen.** The window gets its size before the plugin view goes in, so the autoresizing view is not stretched by the difference.
+
 ## OwnAudioVst 2.1.1
 
 ### What's new
