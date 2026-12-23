@@ -15,12 +15,13 @@ A thread-safe, cross-platform C# library for hosting VST3 plugins (Windows, macO
 7. [Parameter Control](#parameter-control)
 8. [Transport and Tempo](#transport-and-tempo)
 9. [MIDI](#midi)
-10. [Plugin Editor UI](#plugin-editor-ui)
-11. [Plugin Discovery](#plugin-discovery)
-12. [Platform Support](#platform-support)
-13. [API Reference](#api-reference)
-14. [Best Practices](#best-practices)
-15. [Common Pitfalls](#common-pitfalls)
+10. [Plugin Events](#plugin-events)
+11. [Plugin Editor UI](#plugin-editor-ui)
+12. [Plugin Discovery](#plugin-discovery)
+13. [Platform Support](#platform-support)
+14. [API Reference](#api-reference)
+15. [Best Practices](#best-practices)
+16. [Common Pitfalls](#common-pitfalls)
 
 ---
 
@@ -41,13 +42,13 @@ The library exposes two layers:
 │ OpenEditor() │ ─── UI thread ───▶ │  VstEditorController│                    │  Initialize,    │
 └──────────────┘                    └─────────────────────┘                    │  GetParameter…) │
                                              │                                 └─────────────────┘
-┌──────────────┐   ProcessAudio()            │  SPSC queue
+┌──────────────┐   ProcessAudio()            │  lock-free
 │ Audio Thread │ ──── direct ──────────────▶ │  (SetParameter,
 │              │                             │   SetTempo…)
 └──────────────┘                             ▼
                                     ┌─────────────────┐
                                     │   Audio Thread  │
-                                    │  (DrainQueue,   │
+                                    │  (ApplyChanges, │
                                     │   ProcessAudio) │
                                     └─────────────────┘
 ```
@@ -65,7 +66,7 @@ This is the most important concept to understand before integrating the library.
 | **Plugin thread** | All native VST3 operations except audio | `LoadPluginAsync`, `InitializeAsync`, `GetNameAsync`, `GetParameterAsync`, … |
 | **Audio thread** | Real-time audio and MIDI processing | `ProcessAudio`, `SendMidiEvent`, `ProcessMidi` |
 | **UI thread** | Editor window lifecycle (VST3 + OS requirement) | `OpenEditorAsync`, `CloseEditor` |
-| **Any thread** | Lock-free state changes and state queries | `SetParameter`, `SetTempo`, `SetTransportState`, `State`, `IsReady` |
+| **Any thread** | Lock-free state changes and state queries | `SetParameter`, `SetTempo`, `SetTransportState`, `State`, `IsReady`, `LatencySamples` |
 
 ### Key rule
 
@@ -187,7 +188,7 @@ var plugin = new ThreadedVst3Wrapper(nativePath);
 ```csharp
 // Wrong — LoadPlugin on an already-loaded wrapper is not defined behavior.
 // Correct:
-await currentPlugin.DisposeAsync(); // or plugin.Dispose()
+await currentPlugin.DisposeAsync(); // or Dispose()
 currentPlugin = new ThreadedVst3Wrapper();
 await currentPlugin.LoadPluginAsync(newPluginPath);
 ```
@@ -196,7 +197,7 @@ await currentPlugin.LoadPluginAsync(newPluginPath);
 
 ## Audio Processing
 
-`ProcessAudio` is the only method called directly from the **audio thread**. It is designed to be allocation-free and lock-free after the first call.
+`ProcessAudio` is the only method called directly from the **audio thread**. It neither allocates nor takes a lock.
 
 ### Calling from the audio thread
 
@@ -214,8 +215,8 @@ void AudioCallback(float[][] inputs, float[][] outputs, int numSamples)
 
     // ProcessAudio:
     //   1. Atomically transitions Ready → Processing.
-    //   2. Drains the UI→Audio SPSC queue (SetParameter, SetTempo, …).
-    //   3. Calls the native plugin's processing function.
+    //   2. Hands the plugin the parameters, tempo and MIDI set since the last block.
+    //   3. Runs the plugin, with denormals flushed to zero.
     //   4. Transitions back to Ready.
     bool success = plugin.ProcessAudio(inputs, outputs, numChannels: 2, numSamples);
 
@@ -232,23 +233,32 @@ void AudioCallback(float[][] inputs, float[][] outputs, int numSamples)
 ```
 Audio thread enters ProcessAudio()
     │
-    ├─ Check _disposed (volatile read) → return false if disposed
-    ├─ CAS: Ready → Processing         → return false if not Ready
-    ├─ Check _disposed again           → guard against concurrent Dispose
-    ├─ DrainStateQueue()               → apply SetParameter / SetTempo / … from UI
-    ├─ _inner.ProcessAudio(...)        → native plugin call (allocation-free)
-    └─ CAS: Processing → Ready         → restore state
+    ├─ CAS: Ready → Processing     → return false if not Ready (or disposed)
+    ├─ Enter the call gate         → Dispose / InitializeAsync wait for this block
+    ├─ Collect parameters and MIDI → sorted by sample offset
+    ├─ Native plugin call          → no allocation, no lock, denormals flushed
+    ├─ Check the output            → a block with NaN or infinity is muted
+    └─ CAS: Processing → Ready
 ```
+
+One or two channels go to the plugin without a copy. A block that arrives while the plugin is being
+re-initialised or restarted returns `false`; clear the output then, as above.
 
 ### Handling channel counts
 
-The plugin declares its own channel layout after `Initialize`. The wrapper automatically clamps the call to the plugin's declared channel count and passes through any extra channels unchanged:
+The plugin declares its own channel layout after `Initialize`. The wrapper clamps the call to it and passes any extra channels through unchanged:
 
 ```csharp
 // If your audio engine uses 8 channels but the plugin only handles stereo,
 // channels 0-1 go through the plugin and channels 2-7 are passed through.
 plugin.ProcessAudio(inputs, outputs, numChannels: 8, numSamples: 512);
 ```
+
+A mono plugin on a stereo track gets (L+R)/2 and its output goes to both sides.
+
+### Latency
+
+`LatencySamples` can be read on any thread. Some plugins change it while running (a look-ahead switch, an oversampling menu), so subscribe to `PluginEvent` and realign your tracks on `HostEventType.LatencyChanged`. The restart the VST3 standard asks for costs a short gap in that plugin's output.
 
 ---
 
@@ -273,7 +283,7 @@ double gain = await plugin.GetParameterAsync(paramId: 0);
 
 ### Setting parameters (any thread, lock-free)
 
-`SetParameter` enqueues a change into a lock-free SPSC queue. The audio thread drains this queue at the start of every `ProcessAudio` call, applying the change with **~11 ms latency** at 44100/512.
+`SetParameter` leaves the value for the audio thread, which hands it to the plugin with the next block (~11 ms at 44100/512).
 
 ```csharp
 // Safe to call from the UI thread, a timer callback, or anywhere else.
@@ -282,29 +292,29 @@ plugin.SetParameter(paramId: 0, value: 0.75);
 plugin.SetParameter(paramId: 1, value: 0.5);
 ```
 
-> **Note:** The queue holds 512 pending changes. For typical UI interaction (sliders, knobs) this is never an issue. If the queue is ever full, the change is logged and dropped — this indicates a bug in the caller.
+There is one slot per parameter, so nothing overflows: set thousands while the engine stands still and each arrives with its last value. `GetStateAsync` includes changes no block has picked up yet, and `SetStateAsync` discards them.
 
-### Automating parameters at audio rate
+### Automating parameters sample-accurately
 
-For sample-accurate automation, send changes before each `ProcessAudio` call in the audio callback:
+`SetParameterAt` places points inside the next block. The offset counts from its first sample; several points of one parameter make up a ramp for plugins that support it.
 
 ```csharp
 void AudioCallback(float[][] inputs, float[][] outputs, int numSamples)
 {
-    // Apply automation value for this block.
-    plugin.SetParameter(gainParamId, automationEnvelope.NextValue());
+    foreach (var point in automation.PointsIn(position, numSamples))
+        plugin.SetParameterAt(gainParamId, point.Value, point.SampleOffset);
 
-    // ProcessAudio drains the queue first, so the value above is applied
-    // before the native plugin processes this block.
     plugin.ProcessAudio(inputs, outputs, 2, numSamples);
 }
 ```
+
+It returns `false` when 1024 points are waiting already, or with a native library older than 2.2.
 
 ---
 
 ## Transport and Tempo
 
-These are also lock-free SPSC queue operations — safe from any thread, applied on the audio thread.
+These are atomic values too: set them from any thread, the next block uses them. The musical position adds up block by block, so a tempo change does not make it jump.
 
 ```csharp
 // Set BPM (forwarded to the plugin via ProcessContext on every block).
@@ -338,7 +348,7 @@ stopButton.Click += (_, _) =>
 
 ## MIDI
 
-MIDI methods are called **directly from the audio thread** — they do not go through the SPSC queue and have zero latency.
+Send MIDI from the audio thread right before `ProcessAudio`, and it sounds in that very block. Other threads may send too, for example a MIDI input callback: their events land in the next block, and events from all sources are sorted by `SampleOffset`.
 
 ```csharp
 // In your audio callback:
@@ -371,20 +381,61 @@ plugin.ProcessMidi(events);
 
 `SampleOffset` places each event at a precise sample position within the current block, enabling sample-accurate MIDI scheduling.
 
-### MIDI-only plugins
+`ProcessMidi` returns `false` when not every event fitted into the queue.
 
-Some plugins (arpeggiators, chord generators, MIDI effects) accept MIDI but produce no audio output.
+### MIDI output
+
+`ReadMidiOutput` returns what the plugin itself played during the last block. Call it on the audio thread right after `ProcessAudio`; the next block discards what was not read.
 
 ```csharp
-bool isMidiOnly = await plugin.GetIsMidiOnlyAsync();
+private readonly MidiEvent[] _played = new MidiEvent[256];
 
-if (isMidiOnly)
+void AudioCallback(float[][] inputs, float[][] outputs, int numSamples)
 {
-    // No audio processing needed.
-    // Just drive the plugin with MIDI from the audio callback.
-    plugin.SendMidiEvent(0x90, 60, 100);
+    arpeggiator.ProcessAudio(inputs, outputs, 2, numSamples);
+
+    int count = arpeggiator.ReadMidiOutput(_played);
+    synth.ProcessMidi(_played.AsSpan(0, count));   // SampleOffset stays valid within the block
+    synth.ProcessAudio(inputs, outputs, 2, numSamples);
 }
 ```
+
+### MIDI-only plugins
+
+Some plugins (arpeggiators, chord generators, MIDI effects) accept MIDI but produce no audio output; `GetIsMidiOnlyAsync()` tells. They still work block by block, so keep calling `ProcessAudio` and read their notes with `ReadMidiOutput`. Your audio buffers pass through unchanged.
+
+---
+
+## Plugin Events
+
+`PluginEvent` reports what happens on the plugin's side:
+
+```csharp
+plugin.PluginEvent += (_, e) =>
+{
+    switch (e.Type)
+    {
+        case HostEventType.GestureBegin:      automation.Touch(e.ParameterIndex); break;
+        case HostEventType.ParameterEdited:   automation.Write(e.ParameterIndex, e.Value); break;
+        case HostEventType.GestureEnd:        automation.Release(e.ParameterIndex); break;
+        case HostEventType.LatencyChanged:    RealignTracks(plugin.LatencySamples); break;
+        case HostEventType.ParametersChanged: ReloadParameterList(); break;
+        case HostEventType.StateDirty:        project.MarkUnsaved(); break;
+    }
+};
+```
+
+| Type | Meaning |
+|---|---|
+| `GestureBegin`, `GestureEnd` | The user grabbed or released a control in the plugin's window. |
+| `ParameterEdited` | The user moved it; `Value` is the new value. Values you set yourself are not reported. |
+| `LatencyChanged` | `Value` is the new latency in samples. |
+| `BusesChanged` | The channel layout may be different. |
+| `ParametersChanged` | Names, count or values changed, read the list again. |
+| `StateDirty` | Something worth saving changed that is not a parameter. |
+| `EditorClosed` | The user closed the editor window. |
+
+The handler runs on a background thread, at most about 30 times a second; go to your UI thread before touching controls. Without a subscriber nothing runs. If you prefer to poll, `OwnVst3Wrapper.PollEvents(Span<HostEvent>)` does the same without the timer.
 
 ---
 
@@ -464,9 +515,18 @@ Your UI Thread             Plugin Thread             Native UI thread (Win/Linux
 The native library creates and owns the editor window on every platform. On Windows and Linux
 that happens on a native thread with its own message / X11 event loop (STA, per-monitor DPI on
 Windows; `Linux::IRunLoop` for the plugin on Linux); on macOS on the main thread, which is never
-made to wait for another thread. There is no idle to drive from C# — `ProcessIdle()` is kept only
-for compatibility and does nothing. Closing the window with its title-bar button is noticed by the
-native side: `IsEditorOpen` turns false on its own.
+made to wait for another thread. Closing the window with its title-bar button is noticed by the
+native side: `IsEditorOpen` and `VstEditorController.IsOpen` turn false on their own.
+
+### Programs without a UI loop (macOS)
+
+The native library has its own idle timer wherever a UI loop runs, and `ProcessIdle()` does nothing
+there. A macOS console app or service has no main run loop, so restart requests and events wait until
+you drive them, about 30 times a second on the plugin thread:
+
+```csharp
+await plugin.RunOnPluginThreadAsync(plugin.ProcessIdle);
+```
 
 ### Embedding the editor in your own view (iOS, macOS)
 
@@ -595,7 +655,7 @@ string path = OwnVst3Wrapper.GetNativeLibraryPath();  // full path to the loaded
 |---|---|---|---|
 | Windows | x64, x86, ARM64 | VST3 | own window on a native STA thread, per-monitor DPI |
 | macOS 11+ | x64, ARM64 (universal) | VST3, AudioUnit | own window on the main thread, or embedded in your `NSView` (AU) |
-| Linux | x64, ARM64 | VST3 | own X11 window on a native event-loop thread; Wayland via XWayland |
+| Linux (glibc 2.35+) | x64, ARM64 | VST3 | own X11 window on a native event-loop thread; Wayland via XWayland |
 | iOS / iPadOS 15+ | device ARM64, simulator ARM64 / x64 | AudioUnit (AUv3) | embedded in your `UIView` |
 
 On iOS the package adds `ownvst3.xcframework` to the app through a `buildTransitive` targets file —
@@ -624,6 +684,8 @@ through the app's `@rpath`.
 | `State` | Any | Current `VstPluginState`. Volatile read, zero allocation. |
 | `IsReady` | Any | `true` when `State` is `Ready` or `Processing`. |
 | `IsEditorOpen` | Any | `true` when the plugin's editor view is attached. |
+| `LatencySamples` | Any | Processing latency right now. |
+| `PluginEvent` | Background | Edits, gestures, latency, unsaved state, see [Plugin Events](#plugin-events). |
 
 #### Lifecycle (plugin thread)
 
@@ -633,7 +695,8 @@ through the app's `@rpath`.
 | `LoadPluginAsync(descriptor)` | `Task<bool>` | Same, from a `PluginDescriptor` returned by `PluginScanner`. |
 | `LoadPluginAtAsync(path, subIndex)` | `Task<bool>` | Picks one plugin out of a multi-plugin bundle; `subIndex: 0` equals `LoadPluginAsync(path)`. |
 | `InitializeAsync(sampleRate, maxBlockSize)` | `Task<bool>` | Start the audio engine. Sets state to `Ready` or `Error`. |
-| `Dispose()` | — | Stop the plugin thread, free all native resources. |
+| `Dispose()` | — | Waits for the running block and command, then frees all native resources. Commands still queued end with `ObjectDisposedException`. |
+| `DisposeAsync()` | `ValueTask` | The same without blocking the calling thread; preferred on a UI thread. |
 
 #### Info queries (plugin thread)
 
@@ -658,7 +721,8 @@ through the app's `@rpath`.
 
 | Method | Latency |
 |---|---|
-| `SetParameter(paramId, value)` | ~1 block (~11 ms at 44100/512) |
+| `SetParameter(paramId, value)` | ~1 block (~11 ms at 44100/512); never dropped, the last value wins |
+| `SetParameterAt(index, value, sampleOffset)` | the given sample of the next block; `false` with 1024 points waiting |
 | `SetTempo(bpm)` | ~1 block |
 | `SetTransportState(isPlaying)` | ~1 block |
 | `ResetTransportPosition()` | ~1 block |
@@ -669,8 +733,9 @@ through the app's `@rpath`.
 | Method | Returns | Notes |
 |---|---|---|
 | `ProcessAudio(inputs, outputs, numChannels, numSamples)` | `bool` | Only valid when `IsReady`. Transitions state Ready↔Processing. |
-| `SendMidiEvent(status, data1, data2)` | `bool` | Zero latency, no queue. |
-| `ProcessMidi(MidiEvent[])` | `bool` | Zero latency, no queue. |
+| `SendMidiEvent(status, data1, data2)` | `bool` | Sounds in the next `ProcessAudio`; `false` when the queue is full. |
+| `ProcessMidi(MidiEvent[])`, `ProcessMidi(ReadOnlySpan<MidiEvent>)` | `bool` | The same with sample offsets. |
+| `ReadMidiOutput(Span<MidiEvent>)` | `int` | What the plugin played in the last block. |
 
 #### Editor in your own view (UI thread)
 
@@ -689,7 +754,7 @@ through the app's `@rpath`.
 | `OpenEditorAsync(title)` | UI | Preferred. Async size fetch + sync editor attach. |
 | `OpenEditor(title)` | UI | Synchronous variant. |
 | `CloseEditor()` | UI | Detach editor and close native window. |
-| `IsOpen` | Any | `true` if the native window is open. |
+| `IsOpen` | Any | `true` if the native window is open, `false` once the user closed it. |
 | `Dispose()` | UI | Closes editor and releases all OS window resources. |
 
 ---
@@ -721,11 +786,10 @@ plugin.ProcessAudio(inputs, outputs, channels, samples);
 
 ### 2. Stop audio before Dispose
 
-The `Dispose` method waits up to 100 ms for a running `ProcessAudio` call to complete before freeing native memory. To guarantee a clean shutdown, always stop the audio engine before calling `Dispose`:
+`Dispose` is safe next to running audio: it waits for the block under way, and later calls return `false`. Stopping the engine first (or fading the track out) still avoids an audible cut:
 
 ```csharp
-audioEngine.Stop();              // ensures no more ProcessAudio calls
-await Task.Delay(50);            // optional: let any in-flight callback finish
+audioEngine.Stop();
 plugin.Dispose();
 ```
 
@@ -759,14 +823,14 @@ if (plugin.State == VstPluginState.Error) { /* handle */ return; }
 
 ### 6. Match MIDI calls to the audio block
 
-Send MIDI events **inside** the audio callback, not from the UI thread. The `SendMidiEvent` / `ProcessMidi` methods are audio-thread-only:
+A note from the UI thread is safe and sounds at the start of the next block. For exact timing send MIDI **inside** the audio callback, right before `ProcessAudio`:
 
 ```csharp
-// Wrong — calling from UI thread is not safe:
+// Fine for an on-screen keyboard:
 button.Click += (_, _) => plugin.SendMidiEvent(0x90, 60, 100);
 
-// Correct — enqueue the note, send it in the audio callback:
-button.Click += (_, _) => pendingNotes.Enqueue(new MidiEvent(0x90, 60, 100));
+// For a sequencer — enqueue the note, send it in the audio callback:
+button.Click += (_, _) => pendingNotes.Enqueue(new MidiEvent { Status = 0x90, Data1 = 60, Data2 = 100 });
 
 void AudioCallback(...)
 {
@@ -811,20 +875,9 @@ Task.Run(() => editorController.OpenEditor("Plugin")); // ← undefined behavior
 Dispatcher.UIThread.InvokeAsync(() => editorController.OpenEditor("Plugin"));
 ```
 
-### Disposing while the audio thread is still running
-
-```csharp
-// WRONG — Dispose during active audio processing risks a crash.
-plugin.Dispose(); // audio thread might still be inside ProcessAudio!
-
-// CORRECT — stop audio first.
-audioEngine.Stop();
-plugin.Dispose();
-```
-
 ### Expecting SetParameter changes to be instant
 
-`SetParameter` targets the audio thread via the SPSC queue. The change takes effect on the **next audio block** (~11 ms at 44100/512). For UI feedback, maintain your own cached value:
+A `SetParameter` change takes effect with the **next audio block** (~11 ms at 44100/512). For UI feedback, maintain your own cached value:
 
 ```csharp
 private double _gainValue;
@@ -832,7 +885,7 @@ private double _gainValue;
 void OnSliderChanged(double value)
 {
     _gainValue = value;          // UI cache, instant
-    plugin.SetParameter(0, value); // audio queue, ~11 ms
+    plugin.SetParameter(0, value); // next block, ~11 ms
     gainLabel.Text = $"{value:F2}"; // update label from UI cache
 }
 ```

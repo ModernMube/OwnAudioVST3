@@ -13,12 +13,14 @@ A thread-safe, cross-platform C# library for hosting VST3 plugins — and, on ma
 
 ## Features
 
-- **Thread-safe by design** — dedicated plugin thread, lock-free UI→audio parameter queue, atomic state machine
-- **Full VST3 support** — instruments, effects, MIDI-only plugins, parameter automation, transport context
+- **Thread-safe by design** — dedicated plugin thread, lock-free parameter and MIDI hand-over, atomic state machine
+- **Full VST3 support** — instruments, effects, MIDI-only plugins, transport context, restart requests (latency, buses, parameter list)
+- **Sample-accurate automation and MIDI output** — place parameter points inside a block, read back what an arpeggiator played
+- **Plugin events** — edits and gestures in the plugin's own window, latency changes, unsaved state, closed editor
 - **Audio Unit support on macOS and iOS** — AUv2 `.component` bundles and AUv3 extensions alongside VST3, through the same API; on iOS the plugin view goes into a `UIView` you own
 - **Sub-second plugin scanner** — finds VST3 bundles *and* registry-only AudioUnits without loading them; opt into a full scan when you need channel counts
 - **Cross-platform native editors** — the native library creates and owns the editor window: a dedicated STA thread with its own message loop on Windows, the main thread on macOS, an X11 event-loop thread on Linux
-- **Zero allocation audio path** — pre-pinned buffers, no heap allocation inside `ProcessAudio`
+- **Zero allocation audio path** — no heap allocation or lock inside `ProcessAudio`, mono and stereo buffers reach the plugin without a copy, denormals are flushed
 - **Queryable plugin state** — `NotLoaded → Loaded → Ready ↔ Processing | Error`
 - **Automatic platform detection** — native library resolved at runtime for `win-x64`, `osx-arm64`, `linux-x64` and more
 
@@ -27,7 +29,7 @@ A thread-safe, cross-platform C# library for hosting VST3 plugins — and, on ma
 ## Installation
 
 ```bash
-dotnet add package OwnVst3Host
+dotnet add package OwnAudioVst
 ```
 
 ---
@@ -57,7 +59,7 @@ string vendor = await plugin.GetVendorAsync();
 Console.WriteLine($"Loaded: {name} by {vendor}");
 
 // 4. Real-time audio — call ProcessAudio directly from your audio thread.
-//    It drains the UI→audio parameter queue before every block.
+//    Parameters, tempo and MIDI set in the meantime are applied first.
 bool ok = plugin.ProcessAudio(inputs, outputs, numChannels: 2, numSamples: 512);
 
 // 5. Change parameters from the UI thread — lock-free, applied on next audio block.
@@ -68,6 +70,13 @@ plugin.SetTransportState(isPlaying: true);
 // 6. Open the plugin editor on the UI thread (VST3 + OS requirement).
 var editor = new VstEditorController(plugin);
 await editor.OpenEditorAsync(name);
+
+// 7. Hear what the user does in the plugin's window (background thread, max. ~30 times a second).
+plugin.PluginEvent += (_, e) =>
+{
+    if (e.Type == HostEventType.ParameterEdited) RecordAutomation(e.ParameterIndex, e.Value);
+    if (e.Type == HostEventType.LatencyChanged) RealignTracks(plugin.LatencySamples);
+};
 ```
 
 ---
@@ -141,7 +150,7 @@ plugin.DetachEditor();
 
 ```
 UI Thread       ──── async/await ────▶  Plugin Thread   (Load, Init, GetParameter…)
-UI Thread       ──── SPSC queue  ────▶  Audio Thread    (SetParameter, SetTempo…)
+Any thread      ──── lock-free   ────▶  Audio Thread    (SetParameter, SetTempo, MIDI…)
 Audio Thread    ──── direct call ────▶  ProcessAudio    (no marshalling, no allocation)
 UI Thread       ──── UI thread   ────▶  VstEditorController  (CreateEditor, CloseEditor)
 ```
@@ -173,7 +182,7 @@ plugin.ProcessAudio(inputs, outputs, channels, samples);
 | Linux | x64, ARM64 | VST3 | native X11 event-loop thread with `Linux::IRunLoop` |
 | iOS / iPadOS 15+ | device ARM64, simulator ARM64 / x64 | AudioUnit (AUv3) | main thread; the editor is embedded in your own `UIView` |
 
-Native libraries are resolved automatically from `runtimes/{rid}/native/` at runtime.
+Native libraries are resolved automatically from `runtimes/{rid}/native/` at runtime. Linux needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12); Windows needs no Visual C++ Redistributable.
 
 ---
 
@@ -183,10 +192,11 @@ Native libraries are resolved automatically from `runtimes/{rid}/native/` at run
 OwnAudioVST3/
 ├── OwnVST3Host/          # Main library (C#)
 │   ├── ThreadedVst3Wrapper.cs      # Primary API — thread-safe VST3 façade
-│   ├── OwnVst3Wrapper.cs           # Low-level native wrapper + platform detection
+│   ├── OwnVST3*.cs                 # OwnVst3Wrapper: low-level native wrapper + platform detection
+│   ├── OwnVST3Automation.cs        # Plugin events, sample-accurate automation, MIDI output
 │   ├── OwnVST3Formats.cs           # Format-aware extras (AU identifier / bundle sub-index)
 │   ├── PluginDiscovery.cs          # PluginScanner, PluginDescriptor, PluginFormat
-│   ├── LockFreeQueue.cs            # SPSC ring buffer (UI → audio thread)
+│   ├── LockFreeQueue.cs            # SPSC ring buffer, public helper for hosts
 │   └── NativeWindow/
 │       ├── VstEditorController.cs  # Editor lifecycle manager
 │       └── NativeWindow*.cs        # Legacy C#-side windows (unused since the native library owns the window)
@@ -195,12 +205,15 @@ OwnAudioVST3/
 │   ├── include/ownvst3_exports.h   # C ABI exported by the native library (frozen)
 │   ├── src/
 │   │   ├── Exports.cpp             # P/Invoke entry points
-│   │   ├── core/                   # PluginInstance, IPluginBackend, StateCodec, queues, delay line
+│   │   ├── core/                   # PluginInstance, IPluginBackend, StateCodec, audio gate, queues, delay line
 │   │   ├── vst3/                   # VST3 backend, host context, MIDI → VST3 / IMidiMapping
 │   │   ├── au/                     # AudioUnit backend (macOS), component registry
 │   │   ├── scan/                   # Scanner, moduleinfo.json, plugin-cache.xml
 │   │   └── ui/                     # UI thread + editor window per platform (win32 / mac / linux)
-│   └── tests/NativeTests.cpp       # Native unit tests
+│   └── tests/
+│       ├── NativeTests.cpp         # Native unit tests
+│       ├── StressTest.cpp          # Every thread at once, for the sanitizers
+│       └── HostProbe/              # VST3 test plugin, never shipped
 ├── OwnVST3Tests/         # MSTest API tests + golden files recorded with the 1.7.0 build
 ├── runtimes/             # Pre-built native libraries per RID
 │   ├── win-x64/native/ownvst3.dll
@@ -248,17 +261,27 @@ cmake -S OwnVST3Native -B OwnVST3Native/build -DOWNVST3_BUILD_TESTS=ON
 cmake --build OwnVST3Native/build --config Release
 ctest --test-dir OwnVST3Native/build -C Release
 
-# The VST3 SDK sample plugins the API tests load (MIT, built locally, VSTGUI off)
+# The VST3 SDK sample plugins the API tests load (MIT, built locally, VSTGUI off), and our own HostProbe
 cmake -S OwnVST3Native/build/_deps/vst3sdk-src -B OwnVST3Native/build-plugins -DCMAKE_BUILD_TYPE=Release \
-      -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF -DSMTG_RUN_VST_VALIDATOR=OFF
+      -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF -DSMTG_RUN_VST_VALIDATOR=OFF \
+      -DCMAKE_PROJECT_vstsdk_INCLUDE=$PWD/OwnVST3Native/tests/HostProbe/hostprobe.cmake
 cmake --build OwnVST3Native/build-plugins --config Release \
-      --target adelay again-sample-accurate mda-vst3 sync-delay legacy-midicc-out utf16-name
+      --target adelay again-sample-accurate mda-vst3 sync-delay legacy-midicc-out utf16-name hostprobe
 
 # C# API tests against the library you just built
 OWNVST3_NATIVE_LIB=$PWD/OwnVST3Native/build/libownvst3.dylib dotnet test OwnVST3Tests
 ```
 
-`OwnVST3Tests/Golden/` holds what the JUCE-based 1.7.0 build reported for every sample plugin and a few Apple AudioUnits — names, parameter order and defaults, channels, latency, a rendered block, a saved state. The tests hold the current build to it. `OWNVST3_RECORD_GOLDEN=1` rewrites the files. CI runs all of this on Windows x64, macOS and Linux x64.
+`OwnVST3Tests/Golden/` holds what the JUCE-based 1.7.0 build reported for every sample plugin and a few Apple AudioUnits — names, parameter order and defaults, channels, latency, a rendered block, a saved state. The tests hold the current build to it. `OWNVST3_RECORD_GOLDEN=1` rewrites the files. CI runs all of this on Windows x64, macOS, Linux x64 and Linux ARM64.
+
+The stress test drives one plugin from every thread at once: audio, parameters, MIDI, state, restarts, re-initialising and unloading. It is most useful in a sanitizer build:
+
+```bash
+cmake -S OwnVST3Native -B OwnVST3Native/build-tsan -DOWNVST3_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCMAKE_CXX_FLAGS=-fsanitize=thread -DCMAKE_OBJCXX_FLAGS=-fsanitize=thread
+cmake --build OwnVST3Native/build-tsan --target ownvst3_stress
+OwnVST3Native/build-tsan/ownvst3_stress OwnVST3Native/build-plugins/VST3/Release/hostprobe.vst3 20
+```
 
 ---
 
@@ -272,9 +295,10 @@ Topics covered:
 - Architecture overview and threading diagram
 - Plugin state machine reference
 - Audio processing patterns (allocation-free path, channel handling)
-- Parameter control: reading on plugin thread vs. writing via SPSC queue
+- Parameter control: reading on the plugin thread, writing from any thread, sample-accurate automation
 - Transport and tempo integration
-- MIDI scheduling with `SampleOffset`
+- MIDI scheduling with `SampleOffset`, MIDI output
+- Plugin events: edits, latency, unsaved state
 - Editor lifecycle with Avalonia examples
 - Plugin discovery (VST3 directories, AudioUnit scanning) and platform detection
 - Best practices and common pitfalls
