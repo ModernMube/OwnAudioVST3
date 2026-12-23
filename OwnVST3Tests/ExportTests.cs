@@ -26,7 +26,8 @@ namespace OwnVST3Tests
             "OwnPlugin_ScanProgress", "OwnPlugin_ScanCurrentItem", "OwnPlugin_ScanCancel", "OwnPlugin_GetScannedCount",
             "OwnPlugin_GetScannedAt", "OwnPlugin_GetScanCacheXml", "OwnPlugin_RestoreScanCacheXml",
             "OwnPlugin_LoadPluginAt", "OwnPlugin_GetFormatName", "OwnPlugin_GetIdentifier",
-            "OwnPlugin_AttachEditorToView", "OwnPlugin_DetachEditor"
+            "OwnPlugin_AttachEditorToView", "OwnPlugin_DetachEditor",
+            "OwnPlugin_PollEvents", "OwnPlugin_SetParameterAt", "OwnPlugin_ReadMidiOutput"
         };
 
         private static IntPtr _lib;
@@ -45,8 +46,8 @@ namespace OwnVST3Tests
         [TestMethod]
         public void AllExportsResolve()
         {
-            // 50 frozen since 1.7, plus the two embedded-editor ones of 2.1
-            Assert.HasCount(52, _allExports);
+            // 50 frozen since 1.7, plus the two embedded-editor ones of 2.1 and the three of 2.2
+            Assert.HasCount(55, _allExports);
             foreach (string name in _allExports)
                 Assert.IsTrue(NativeLibrary.TryGetExport(_lib, name, out _), "missing export " + name);
         }
@@ -58,6 +59,7 @@ namespace OwnVST3Tests
             Assert.AreEqual(IntPtr.Size == 8 ? 8 : 4, (int)Marshal.OffsetOf<OwnVst3Wrapper.VST3ParameterC>("name"));
             Assert.AreEqual(8, Marshal.SizeOf<OwnVst3Wrapper.MidiEventC>());
             Assert.AreEqual(4, (int)Marshal.OffsetOf<OwnVst3Wrapper.MidiEventC>("sampleOffset"));
+            Assert.AreEqual(16, Marshal.SizeOf<OwnVst3Wrapper.HostEventC>());
             Assert.AreEqual(IntPtr.Size * 2 + 8, Marshal.SizeOf<OwnVst3Wrapper.AudioBufferC>());
         }
 
@@ -119,6 +121,10 @@ namespace OwnVST3Tests
                 Assert.IsFalse(w.SetState(new byte[] { 1, 2, 3 }));
                 Assert.IsFalse(w.SendMidiEvent(0x90, 60, 100));
                 Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => w.GetParameterAt(0));
+
+                Assert.IsFalse(w.SetParameterAt(0, 0.5, 0));
+                Assert.AreEqual(0, w.PollEvents(new HostEvent[8]));
+                Assert.AreEqual(0, w.ReadMidiOutput(new MidiEvent[8]));
 
                 w.SetTempo(140);
                 w.SetTransportState(true);
