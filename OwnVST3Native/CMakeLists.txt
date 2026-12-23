@@ -13,8 +13,11 @@ if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
     endif()
 endif()
 
+# The C runtime goes into the DLL: no Visual C++ redistributable to install on the user's machine
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 project(ownvst3
-    VERSION 2.0.0
+    VERSION 2.2.0
     DESCRIPTION "VST3 / AudioUnit host library exposing a stable C API for .NET P/Invoke."
     LANGUAGES C CXX
 )
@@ -76,6 +79,7 @@ add_library(ownvst3 SHARED
     src/core/BackendFactory.cpp
     src/scan/Scanner.cpp
     src/au/AudioUnitRegistry.cpp
+    src/ui/IdleTicker.cpp
 )
 target_include_directories(ownvst3 PRIVATE include src)
 target_link_libraries(ownvst3 PRIVATE ownvst3_core)
@@ -85,6 +89,7 @@ if(NOT OWNVST3_IOS)
         src/vst3/Vst3Backend.cpp
         src/vst3/HostContext.cpp
         src/vst3/MidiToVst.cpp
+        src/vst3/ParamChanges.cpp
         src/scan/Vst3ModuleInfo.cpp
     )
     target_link_libraries(ownvst3 PRIVATE ownvst3_vst3sdk)
@@ -157,6 +162,7 @@ elseif(APPLE)
     target_link_libraries(ownvst3 PRIVATE
         "-framework Cocoa"
         "-framework AudioToolbox"
+        "-framework CoreAudio"
         "-framework AVFoundation"
         "-framework CoreAudioKit"
         "-framework CoreFoundation"
@@ -179,13 +185,24 @@ elseif(UNIX)
         target_link_libraries(ownvst3 PRIVATE X11::X11 dl Threads::Threads)
     endif()
     target_link_options(ownvst3 PRIVATE "-Wl,--exclude-libs,ALL" "-Wl,--no-undefined")
+    # A newer libstdc++ than the user's distribution has is the usual reason for not loading at all.
+    # libgcc stays shared, exceptions out of a plugin need the one unwinder.
+    target_link_options(ownvst3 PRIVATE -static-libstdc++)
 endif()
 
 # ─── Native unit tests ────────────────────────────────────────────────────────
 
 if(OWNVST3_BUILD_TESTS AND NOT OWNVST3_IOS)
     enable_testing()
-    add_executable(ownvst3_tests tests/NativeTests.cpp src/vst3/MidiToVst.cpp)
+    add_executable(ownvst3_tests tests/NativeTests.cpp src/vst3/MidiToVst.cpp src/vst3/ParamChanges.cpp)
     target_link_libraries(ownvst3_tests PRIVATE ownvst3_core ownvst3_vst3sdk)
     add_test(NAME ownvst3_tests COMMAND ownvst3_tests)
+
+    find_package(Threads REQUIRED)
+    add_executable(ownvst3_stress tests/StressTest.cpp)
+    target_include_directories(ownvst3_stress PRIVATE include)
+    target_link_libraries(ownvst3_stress PRIVATE ownvst3 Threads::Threads)
+    if(APPLE)
+        target_link_libraries(ownvst3_stress PRIVATE "-framework CoreFoundation")
+    endif()
 endif()

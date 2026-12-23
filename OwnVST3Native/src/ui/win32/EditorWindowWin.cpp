@@ -154,6 +154,7 @@ namespace
                     const auto* r = reinterpret_cast<const RECT*>(lp);
                     SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                                  SWP_NOZORDER | SWP_NOACTIVATE);
+                    if (_callbacks.scaleChanged) _callbacks.scaleChanged();
                     return 0;
                 }
 

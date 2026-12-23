@@ -58,6 +58,10 @@ MidiConversion ownvst3_convertMidi(const MidiEventC& in, int blockSize, const Mi
         case 0xB0:
             return mapped(d1, d2 / 127.0);
 
+        case 0xC0:
+            value = d1;
+            return MidiConversion::Program;
+
         case 0xD0:
             return mapped(kAfterTouch, d1 / 127.0);
 
@@ -66,5 +70,45 @@ MidiConversion ownvst3_convertMidi(const MidiEventC& in, int blockSize, const Mi
 
         default:
             return MidiConversion::None;
+    }
+}
+
+bool ownvst3_convertToMidi(const Event& in, MidiEventC& out) noexcept
+{
+    auto seven = [](float v) { return static_cast<uint8_t>(std::clamp(static_cast<int>(v * 127.0f + 0.5f), 0, 127)); };
+    auto make  = [&](int status, int channel, int d1, int d2) {
+        out.status       = static_cast<uint8_t>(status | (channel & 0x0F));
+        out.data1        = static_cast<uint8_t>(d1 & 0x7F);
+        out.data2        = static_cast<uint8_t>(d2 & 0x7F);
+        out._reserved    = 0;
+        out.sampleOffset = in.sampleOffset;
+        return true;
+    };
+
+    switch (in.type)
+    {
+        case Event::kNoteOnEvent:       // velocity 0 would read as a note off
+            return make(0x90, in.noteOn.channel, in.noteOn.pitch, std::max<int>(1, seven(in.noteOn.velocity)));
+
+        case Event::kNoteOffEvent:
+            return make(0x80, in.noteOff.channel, in.noteOff.pitch, seven(in.noteOff.velocity));
+
+        case Event::kPolyPressureEvent:
+            return make(0xA0, in.polyPressure.channel, in.polyPressure.pitch, seven(in.polyPressure.pressure));
+
+        case Event::kLegacyMIDICCOutEvent:
+        {
+            const auto& cc = in.midiCCOut;
+            switch (cc.controlNumber)
+            {
+                case kAfterTouch:        return make(0xD0, cc.channel, cc.value, 0);
+                case kPitchBend:         return make(0xE0, cc.channel, cc.value, cc.value2);
+                case kCtrlProgramChange: return make(0xC0, cc.channel, cc.value, 0);
+                case kCtrlPolyPressure:  return make(0xA0, cc.channel, cc.value, cc.value2);
+                default:                 return cc.controlNumber < 128 && make(0xB0, cc.channel, cc.controlNumber, cc.value);
+            }
+        }
+        default:
+            return false;
     }
 }

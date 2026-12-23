@@ -46,6 +46,21 @@ namespace OwnVST3Tests
             }
         }
 
+        /// <summary>The limiter grows a read-only meter some time after it was initialized, only now and then in time to be seen.</summary>
+        [TestMethod]
+        public void MetersThatTurnUpLaterStayOffTheList()
+        {
+            for (int i = 0; i < 12; i++)
+            {
+                using (var p = TestEnv.Load(Limiter, 0, i % 2 == 0 ? 44100 : 48000, Block))
+                {
+                    if (i > 5) { Thread.Sleep(20); Assert.IsTrue(p.Initialize(44100, Block)); }
+                    CollectionAssert.AreEqual(new[] { "Attack Time", "Release Time", "Pre-Gain" },
+                        p.GetAllParameters().Select(x => x.Name).ToArray(), $"round {i}");
+                }
+            }
+        }
+
         [TestMethod]
         public void DryMixPassesInputThrough()
         {

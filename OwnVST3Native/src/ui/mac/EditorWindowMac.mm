@@ -85,6 +85,15 @@ namespace
             [_window makeKeyAndOrderFront:nil];
         }
 
+        void hide() override
+        {
+            if (_window.parentWindow) [_window.parentWindow removeChildWindow:_window];
+            closeChildren();
+            [_window orderOut:nil];
+        }
+
+        void setOwner(void* owner) override { _parent = ownerWindow(owner); }
+
         void setContentSize(int width, int height) override
         {
             _delegate.programmaticResize = YES;
@@ -117,15 +126,20 @@ namespace
             _window.initialFirstResponder = nil;
             _content.nextKeyView = nil;
 
+            closeChildren();
+            [_window orderOut:nil];
+        }
+
+    private:
+        void closeChildren()
+        {
             for (NSWindow* child in [_window.childWindows copy])
             {
                 [_window removeChildWindow:child];
                 [child orderOut:nil];
             }
-            [_window orderOut:nil];
         }
 
-    private:
         static NSWindow* ownerWindow(void* owner)
         {
             if (!owner) return nil;

@@ -41,17 +41,17 @@ PluginKind ownvst3_kindOf(const std::string& identifier)
     return PluginKind::Unknown;
 }
 
-std::unique_ptr<IPluginBackend> ownvst3_createBackend(const std::string& identifier, int subIndex)
+std::unique_ptr<IPluginBackend> ownvst3_createBackend(const std::string& identifier, int subIndex, BackendHost* host)
 {
     switch (ownvst3_kindOf(identifier))
     {
 #if !defined(OWNVST3_NO_VST3)
         case PluginKind::Vst3:
-            return Vst3Backend::load(withoutTrailingSlash(identifier), subIndex);
+            return Vst3Backend::load(withoutTrailingSlash(identifier), subIndex, host);
 #endif
 #if defined(__APPLE__)
         case PluginKind::AudioUnit:
-            return ownvst3_createAuBackend(withoutTrailingSlash(identifier), subIndex);
+            return ownvst3_createAuBackend(withoutTrailingSlash(identifier), subIndex, host);
 #endif
         default:
             return nullptr;

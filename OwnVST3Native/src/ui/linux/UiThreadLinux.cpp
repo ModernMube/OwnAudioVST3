@@ -41,6 +41,30 @@ namespace
     std::map<UiThread::TimerId, TimerHandler> s_timers;
     UiThread::TimerId                       s_nextTimer = 1;
 
+    XErrorHandler s_appErrors = nullptr;
+
+    // Xlib's own handler ends the whole process, over a window the plugin closed too early.
+    // Whatever handler the app had still hears about everything that is not ours.
+    int onXError(Display* display, XErrorEvent* e)
+    {
+        return s_appErrors && display != s_display ? s_appErrors(display, e) : 0;
+    }
+
+    void installErrorHandler()
+    {
+        const XErrorHandler app     = XSetErrorHandler(nullptr);
+        const XErrorHandler builtin = XSetErrorHandler(onXError);
+        if (app != builtin && app != onXError) s_appErrors = app;
+    }
+
+    // a plugin that throws takes down its own call, not the host
+    template <typename Fn>
+    bool survives(Fn&& fn)
+    {
+        try         { fn(); return true; }
+        catch (...) { return false; }
+    }
+
     void wake()
     {
         const uint64_t one = 1;
@@ -61,7 +85,7 @@ namespace
                 fn = std::move(s_tasks.front());
                 s_tasks.pop_front();
             }
-            fn();
+            survives(fn);
         }
     }
 
@@ -76,7 +100,7 @@ namespace
             if (it != s_windows.end())
             {
                 auto fn = it->second;
-                fn(ev);
+                survives([&] { fn(ev); });
             }
         }
     }
@@ -96,7 +120,7 @@ namespace
                     due.emplace_back(id, t.fn);
                     t.due = now + std::chrono::milliseconds(t.intervalMs);
                 }
-                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(t.due - now).count();
+                const auto left = std::chrono::ceil<std::chrono::milliseconds>(t.due - now).count();
                 nextMs = std::min<int>(nextMs, static_cast<int>(std::max<long long>(0, left)));
             }
         }
@@ -108,7 +132,7 @@ namespace
                 std::lock_guard<std::mutex> lock(s_timerMutex);
                 alive = s_timers.count(id) != 0;
             }
-            if (alive) fn();
+            if (alive) survives(fn);
         }
 
         return nextMs;
@@ -117,6 +141,7 @@ namespace
     void threadMain(std::promise<void>* ready)
     {
         s_display  = XOpenDisplay(nullptr);
+        if (s_display) installErrorHandler();
         s_threadId = std::this_thread::get_id();
         ready->set_value();
 
@@ -148,7 +173,7 @@ namespace
                 auto it = s_fds.find(ids[i - first]);
                 if (it == s_fds.end()) continue;
                 auto fn = it->second.fn;
-                fn();
+                survives(fn);
             }
         }
     }
@@ -215,14 +240,14 @@ namespace UiThread
 
     void call(const std::function<void()>& fn)
     {
-        if (isCurrent()) { fn(); return; }
+        if (isCurrent()) { survives(fn); return; }
 
         std::mutex m;
         std::condition_variable cv;
         bool done = false;
 
         post([&] {
-            fn();
+            survives(fn);
             std::lock_guard<std::mutex> lock(m);
             done = true;
             cv.notify_one();
@@ -275,7 +300,6 @@ namespace UiThread
 
     bool guarded(void (*fn)(void*), void* ctx)
     {
-        fn(ctx);
-        return true;
+        return survives([&] { fn(ctx); });
     }
 }

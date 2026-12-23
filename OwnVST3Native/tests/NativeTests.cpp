@@ -1,11 +1,17 @@
 // No framework: TEST registers itself, CHECK records and goes on. Exit code = failures.
 
+#include "core/AudioBuffers.h"
+#include "core/AudioGate.h"
 #include "core/AuIdentifier.h"
 #include "core/DelayLine.h"
+#include "core/HostEvents.h"
+#include "core/MidiBuffer.h"
 #include "core/MpscQueue.h"
+#include "core/ParamInbox.h"
 #include "core/StateCodec.h"
 #include "scan/CacheXml.h"
 #include "vst3/MidiToVst.h"
+#include "vst3/ParamChanges.h"
 
 #include "public.sdk/source/vst/utility/uid.h"
 
@@ -13,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -315,7 +322,7 @@ TEST(midi_poly_pressure_and_unknown)
     CHECK(ownvst3_convertMidi({ 0xA1, 64, 127, 0, 0 }, 64, map, ev, pid, v) == MidiConversion::Event);
     CHECK(ev.type == Event::kPolyPressureEvent && ev.polyPressure.channel == 1);
     CHECK(ownvst3_convertMidi({ 0xF8, 0, 0, 0, 0 }, 64, map, ev, pid, v) == MidiConversion::None);
-    CHECK(ownvst3_convertMidi({ 0xC0, 5, 0, 0, 0 }, 64, map, ev, pid, v) == MidiConversion::None);
+    CHECK(ownvst3_convertMidi({ 0xC0, 5, 0, 0, 0 }, 64, map, ev, pid, v) == MidiConversion::Program && v == 5);
 }
 
 TEST(delay_line_delays_by_latency)
@@ -384,6 +391,170 @@ TEST(mpsc_many_producers)
     long long want = 0;
     for (int t = 0; t < 4; ++t) for (int i = 0; i < 200; ++i) want += t * 1000 + i;
     CHECK(sum == want);
+}
+
+TEST(gate_never_lets_both_sides_in)
+{
+    AudioGate gate;
+    std::atomic<bool> stop { false };
+    std::atomic<int>  rebuilding { 0 }, clashes { 0 };
+
+    std::vector<std::thread> callers;
+    for (int t = 0; t < 3; ++t)
+        callers.emplace_back([&] {
+            while (!stop)
+            {
+                AudioGate::Pass pass(gate);
+                if (pass && rebuilding.load(std::memory_order_relaxed) != 0) ++clashes;
+            }
+        });
+
+    for (int i = 0; i < 3000; ++i)
+    {
+        AudioGate::Parked outer(gate);
+        {
+            AudioGate::Parked nested(gate);
+        }
+        rebuilding.store(1, std::memory_order_relaxed);
+        if (gate.enter()) { ++clashes; gate.leave(); }
+        rebuilding.store(0, std::memory_order_relaxed);
+    }
+    stop = true;
+    for (auto& t : callers) t.join();
+
+    CHECK(clashes == 0);
+    CHECK(gate.enter());
+}
+
+TEST(inbox_keeps_every_last_value)
+{
+    ParamInbox inbox(3000);
+    for (int round = 0; round < 3; ++round)
+        for (int i = 0; i < 3000; ++i) inbox.set(i, round + i / 3000.0);
+
+    int n = 0;
+    inbox.drain([&](int i, double v) { CHECK(v == 2 + i / 3000.0); ++n; });
+    CHECK(n == 3000 && !inbox.pending());
+
+    inbox.set(64, 0.5);
+    CHECK(inbox.test(64) && !inbox.test(63));
+    inbox.clear();
+    n = 0;
+    inbox.drain([&](int, double) { ++n; });
+    CHECK(n == 0);
+}
+
+TEST(inbox_loses_nothing_across_threads)
+{
+    constexpr int kEach = 200, kThreads = 4;
+    ParamInbox inbox(kEach * kThreads);
+    std::vector<double> got(kEach * kThreads, -1.0);
+
+    std::atomic<int> running { kThreads };
+    std::vector<std::thread> writers;
+    for (int t = 0; t < kThreads; ++t)
+        writers.emplace_back([&, t] {
+            for (int round = 0; round <= 200; ++round)
+                for (int i = 0; i < kEach; ++i) inbox.set(i * kThreads + t, round);
+            --running;
+        });
+
+    auto take = [&] { inbox.drain([&](int i, double v) { got[static_cast<size_t>(i)] = v; }); };
+    while (running > 0) take();
+    for (auto& w : writers) w.join();
+    take();
+
+    for (double v : got) CHECK(v == 200.0);
+}
+
+TEST(host_events_flags_stay_and_edits_need_a_listener)
+{
+    HostEvents events;
+    HostEventC e[4];
+
+    events.edit(OWNPLUGIN_EVENT_PARAM_EDITED, 1, 0.1);
+    for (int i = 0; i < 1000; ++i) events.raise(OWNPLUGIN_EVENT_LATENCY_CHANGED);
+    CHECK(events.poll(e, 4, 64) == 1);
+    CHECK(e[0].type == OWNPLUGIN_EVENT_LATENCY_CHANGED && e[0].paramIndex == -1 && e[0].value == 64.0);
+
+    events.edit(OWNPLUGIN_EVENT_GESTURE_BEGIN, 7, 0.0);
+    events.edit(OWNPLUGIN_EVENT_PARAM_EDITED, 7, 0.5);
+    events.raise(OWNPLUGIN_EVENT_STATE_DIRTY);
+    CHECK(events.poll(e, 1, 0) == 1 && e[0].type == OWNPLUGIN_EVENT_GESTURE_BEGIN);
+    CHECK(events.poll(e, 4, 0) == 2);
+    CHECK(e[0].paramIndex == 7 && e[0].value == 0.5 && e[1].type == OWNPLUGIN_EVENT_STATE_DIRTY);
+    CHECK(events.poll(e, 4, 0) == 0);
+}
+
+TEST(sort_is_stable)
+{
+    MidiEventC e[] = { { 1, 0, 0, 0, 10 }, { 2, 0, 0, 0, 5 }, { 3, 0, 0, 0, 10 }, { 4, 0, 0, 0, 0 }, { 5, 0, 0, 0, 5 } };
+    sortBySampleOffset(e, 5);
+    const uint8_t want[] = { 4, 2, 5, 1, 3 };
+    for (int i = 0; i < 5; ++i) CHECK(e[i].status == want[i]);
+}
+
+TEST(parameter_points_share_a_pool)
+{
+    FixedParameterChanges::IdMap ids;
+    for (int i = 0; i < 200; ++i) ids[static_cast<ParamID>(1000 + i)] = i;
+    FixedParameterChanges c;
+    c.resize(200, &ids);
+
+    for (int i = 0; i < 200; ++i) CHECK(c.add(static_cast<ParamID>(1000 + i), i, 0, 0.5));
+    for (int p = 1; p <= 10; ++p) CHECK(c.add(1005, 5, p * 4, p / 10.0));
+    CHECK(c.getParameterCount() == 200);
+
+    auto& q = c.queue(5);
+    int32 offset = 0;
+    ParamValue v = 0;
+    CHECK(q.getPointCount() == 11 && q.paramIndex() == 5);
+    CHECK(q.getPoint(10, offset, v) == kResultTrue && offset == 40 && v == 1.0);
+
+    // a longer curve than there is room for keeps its end
+    for (int p = 11; p < 500; ++p) c.add(1005, 5, p * 4, 0.25);
+    CHECK(q.getPointCount() == FixedParamQueue::kMaxPoints);
+    CHECK(q.getPoint(q.getPointCount() - 1, offset, v) == kResultTrue && offset == 499 * 4 && v == 0.25);
+
+    c.clear();
+    int32 slot = -1;
+    auto* plugin = c.addParameterData(1007, slot);
+    CHECK(plugin && slot == 0 && c.queue(0).paramIndex() == 7);
+    CHECK(c.addParameterData(1007, slot) == plugin && c.getParameterCount() == 1);
+    CHECK(c.addParameterData(5, slot) && slot == 1 && c.queue(1).paramIndex() == -1);
+}
+
+TEST(events_become_midi)
+{
+    Event ev {};
+    MidiEventC m {};
+    ev.sampleOffset = 9;
+    ev.type = Event::kNoteOnEvent;
+    ev.noteOn.channel = 3; ev.noteOn.pitch = 64; ev.noteOn.velocity = 0.001f;
+    CHECK(ownvst3_convertToMidi(ev, m) && m.status == 0x93 && m.data1 == 64 && m.data2 == 1 && m.sampleOffset == 9);
+
+    ev = {};
+    ev.type = Event::kLegacyMIDICCOutEvent;
+    ev.midiCCOut.controlNumber = kPitchBend;
+    ev.midiCCOut.value = 0x11; ev.midiCCOut.value2 = 0x40;
+    CHECK(ownvst3_convertToMidi(ev, m) && m.status == 0xE0 && m.data1 == 0x11 && m.data2 == 0x40);
+
+    ev.type = Event::kDataEvent;
+    CHECK(!ownvst3_convertToMidi(ev, m));
+}
+
+TEST(buffers_are_aligned_and_checked)
+{
+    ChannelBuffers b;
+    b.allocate(5, 441);
+    for (int c = 0; c < 5; ++c) CHECK((reinterpret_cast<uintptr_t>(b.channel(c)) & 63) == 0);
+
+    float* x = b.channel(4);
+    CHECK(audio::isSilent(x, 441) && audio::allFinite(x, 441));
+    x[440] = std::numeric_limits<float>::infinity();
+    CHECK(!audio::isSilent(x, 441) && !audio::allFinite(x, 441));
+    x[440] = std::numeric_limits<float>::max();
+    CHECK(audio::allFinite(x, 441));
 }
 
 int main()

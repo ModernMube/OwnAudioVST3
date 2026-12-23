@@ -174,7 +174,7 @@ void Scanner::fullScan(int formatMask)
 
 bool Scanner::describe(const std::string& identifier, PluginRecord& out)
 {
-    auto backend = ownvst3_createBackend(identifier, 0);
+    auto backend = ownvst3_createBackend(identifier, 0, nullptr);
     if (!backend) return false;
 
     const auto& m = backend->meta();

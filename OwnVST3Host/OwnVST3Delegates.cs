@@ -94,6 +94,7 @@ namespace OwnVST3Host
 
             _initFormatDelegates();
             _initEmbedDelegates();
+            _initAutomationDelegates();
         }
 
         private void* _export(string functionName)

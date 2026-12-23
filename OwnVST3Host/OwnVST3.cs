@@ -17,24 +17,14 @@ namespace OwnVST3Host
         private IntPtr _libraryHandle;
         private bool _disposed = false;
 
+        // Calls inside the native library right now, sign bit set once Dispose has begun
+        private int _calls;
+
         // Library name constants
         private const string WindowsLibraryName = "ownvst3.dll";
         private const string LinuxLibraryName = "libownvst3.so";
         private const string MacOSLibraryName = "libownvst3.dylib";
         private const string IOSLibraryName = "ownvst3.framework/ownvst3";
-
-        // Planar scratch the plugin reads and writes, off the GC heap entirely. Pinning
-        // the caller's float[] per block used to cost two GC handles per channel per
-        // block and fragmented gen0 for as long as playback ran.
-        private unsafe float** _inPlanes;
-        private unsafe float** _outPlanes;
-        private unsafe float*  _inData;
-        private unsafe float*  _outData;
-        private int _preallocChannels;
-        private int _preallocBlock;
-
-        private int _actualIn  = 2;
-        private int _actualOut = 2;
 
         #endregion
 
@@ -393,9 +383,9 @@ namespace OwnVST3Host
 
         protected virtual void Dispose(bool disposing)
         {
-            if (!_disposed)
+            if (_close())
             {
-                _freeScratch();
+                _disposed = true;
 
                 if (_pluginHandle != IntPtr.Zero)
                 {
@@ -423,9 +413,41 @@ namespace OwnVST3Host
                     NativeLibrary.Free(_libraryHandle);
                     _libraryHandle = IntPtr.Zero;
                 }
-
-                _disposed = true;
             }
+        }
+
+        /// <summary>
+        /// The audio, MIDI and parameter calls may come from any thread while another one disposes.
+        /// Each of them checks in here, and Dispose waits until the last one has left.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool _enter()
+        {
+            if (Interlocked.Increment(ref _calls) > 0) return true;
+            Interlocked.Decrement(ref _calls);
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void _leave() => Interlocked.Decrement(ref _calls);
+
+        // False when somebody else is disposing already
+        private bool _close()
+        {
+            if (Interlocked.Or(ref _calls, int.MinValue) < 0) return false;
+
+            var _wait = new SpinWait();
+            while (Volatile.Read(ref _calls) != int.MinValue) _wait.SpinOnce();
+            return true;
+        }
+
+        /// <summary>Set by the threaded facade: late calls get a default back, no exception on an audio thread.</summary>
+        internal bool QuietAfterDispose;
+
+        private T _gone<T>()
+        {
+            if (QuietAfterDispose) return default;
+            throw new ObjectDisposedException(nameof(OwnVst3Wrapper));
         }
         #endregion
 #nullable restore warnings

@@ -129,8 +129,10 @@ namespace OwnVST3Host
         /// <returns>True if successful</returns>
         public bool SetParameter(int paramId, double value)
         {
-            CheckDisposed();
-            return _setParameterFunc(_pluginHandle, paramId, value) != 0;
+            if (!_enter()) return _gone<bool>();
+            bool _ok = _setParameterFunc(_pluginHandle, paramId, value) != 0;
+            _leave();
+            return _ok;
         }
 
         /// <summary>
@@ -140,121 +142,75 @@ namespace OwnVST3Host
         /// <returns>Parameter value</returns>
         public double GetParameter(int paramId)
         {
-            CheckDisposed();
-            return _getParameterFunc(_pluginHandle, paramId);
+            if (!_enter()) return _gone<double>();
+            double v = _getParameterFunc(_pluginHandle, paramId);
+            _leave();
+            return v;
         }
 
         /// <summary>
-        /// Initializes the plugin and lays out the planar scratch ProcessAudio hands it,
-        /// so the audio thread never allocates or pins. Safe to call again to grow the block.
+        /// Prepares the plugin for blocks of up to maxBlockSize. Safe to call again to grow the block,
+        /// also while audio runs: the blocks in between come back dry.
         /// </summary>
         public bool Initialize(double sampleRate, int maxBlockSize)
         {
             CheckDisposed();
-
-            if (_initializeFunc(_pluginHandle, sampleRate, maxBlockSize) == 0)
-                return false;
-
-            _actualIn = ActualInputChannels;
-            _actualOut = ActualOutputChannels;
-
-            int channels = Math.Max(1, Math.Max(_actualIn, _actualOut));
-            if (channels != _preallocChannels || maxBlockSize != _preallocBlock)
-                _allocScratch(channels, maxBlockSize);
-
-            return true;
-        }
-
-        private unsafe void _allocScratch(int channels, int block)
-        {
-            _freeScratch();
-
-            nuint _ptrBytes = (nuint)channels * (nuint)sizeof(float*);
-            nuint _dataBytes = (nuint)channels * (nuint)block * sizeof(float);
-
-            _inPlanes = (float**)NativeMemory.Alloc(_ptrBytes);
-            _outPlanes = (float**)NativeMemory.Alloc(_ptrBytes);
-            _inData = (float*)NativeMemory.AlignedAlloc(_dataBytes, 64);
-            _outData = (float*)NativeMemory.AlignedAlloc(_dataBytes, 64);
-
-            NativeMemory.Clear(_inData, _dataBytes);
-            NativeMemory.Clear(_outData, _dataBytes);
-
-            for (int c = 0; c < channels; c++)
-            {
-                _inPlanes[c] = _inData + (nint)c * block;
-                _outPlanes[c] = _outData + (nint)c * block;
-            }
-
-            _preallocChannels = channels;
-            _preallocBlock = block;
-        }
-
-        private unsafe void _freeScratch()
-        {
-            if (_inPlanes != null) { NativeMemory.Free(_inPlanes); _inPlanes = null; }
-            if (_outPlanes != null) { NativeMemory.Free(_outPlanes); _outPlanes = null; }
-            if (_inData != null) { NativeMemory.AlignedFree(_inData); _inData = null; }
-            if (_outData != null) { NativeMemory.AlignedFree(_outData); _outData = null; }
-
-            _preallocChannels = 0;
-            _preallocBlock = 0;
+            return _initializeFunc(_pluginHandle, sampleRate, maxBlockSize) != 0;
         }
 
         /// <summary>
-        /// Processes audio data through the plugin
+        /// Processes audio data through the plugin. No copy and no allocation, the plugin host works on the
+        /// arrays themselves. False means dry: not initialized yet, or a block longer than Initialize() was told.
         /// </summary>
-        /// <param name="inputs">Input audio data</param>
-        /// <param name="outputs">Output audio data</param>
+        /// <param name="inputs">Input audio data, an instrument gets by without any</param>
+        /// <param name="outputs">Output audio data, may be the same arrays</param>
         /// <param name="numChannels">Number of channels</param>
         /// <param name="numSamples">Number of samples per channel</param>
         /// <returns>True if successful</returns>
-        public unsafe bool ProcessAudio(float[][] inputs, float[][] outputs, int numChannels, int numSamples)
+        public bool ProcessAudio(float[][] inputs, float[][] outputs, int numChannels, int numSamples)
         {
-            CheckDisposed();
-
-            // The wider of the two buses, the same way Initialize preallocated. An instrument
-            // has no input bus at all, and taking the narrower one made that a zero here - the
-            // plugin was never called and every block came back silent.
-            int _pluginChannels = Math.Min(numChannels, Math.Max(_actualIn, _actualOut));
-            _pluginChannels = Math.Min(_pluginChannels, _preallocChannels);
-
-            // No audio bus, or a block the scratch was not sized for: dry through, no rebuild
-            // here. Initialize() is where the buffers grow, and it is not audio-thread work.
-            if (_pluginChannels <= 0 || numSamples > _preallocBlock)
+            if (!_enter()) return _gone<bool>();
+            try
             {
-                int _copyChannels = Math.Min(inputs.Length, outputs.Length);
-                for (int ch = 0; ch < _copyChannels; ch++)
-                    inputs[ch].AsSpan(0, numSamples).CopyTo(outputs[ch]);
+                int _count = Math.Min(numChannels, outputs.Length);
+                if (_count <= 0) return false;
+
+                float** _in = stackalloc float*[_count];
+                float** _out = stackalloc float*[_count];
+                if (_pinAndProcess(inputs, outputs, _in, _out, 0, _count, numSamples)) return true;
+
+                for (int ch = 0; ch < _count; ch++)
+                {
+                    if (ch < inputs.Length) inputs[ch].AsSpan(0, numSamples).CopyTo(outputs[ch]);
+                    else outputs[ch].AsSpan(0, numSamples).Clear();
+                }
                 return false;
             }
+            finally { _leave(); }
+        }
 
-            for (int ch = 0; ch < _pluginChannels; ch++)
-                inputs[ch].AsSpan(0, numSamples).CopyTo(new Span<float>(_inPlanes[ch], numSamples));
-
-            AudioBufferC buffer = new AudioBufferC
+        // One stack frame per channel: a fixed local costs nothing, a GCHandle per channel and block did
+        private bool _pinAndProcess(float[][] inputs, float[][] outputs, float** ins, float** outs, int ch, int count, int frames)
+        {
+            if (ch == count)
             {
-                inputs = (IntPtr)_inPlanes,
-                outputs = (IntPtr)_outPlanes,
-                numChannels = _pluginChannels,
-                numSamples = numSamples
-            };
-
-            bool result = _processAudioFunc(_pluginHandle, &buffer) != 0;
-
-            for (int ch = 0; ch < _pluginChannels; ch++)
-            {
-                if (result)
-                    new Span<float>(_outPlanes[ch], numSamples).CopyTo(outputs[ch].AsSpan(0, numSamples));
-                else
-                    inputs[ch].AsSpan(0, numSamples).CopyTo(outputs[ch]);
+                AudioBufferC buffer = new AudioBufferC
+                {
+                    inputs = (IntPtr)ins,
+                    outputs = (IntPtr)outs,
+                    numChannels = count,
+                    numSamples = frames
+                };
+                return _processAudioFunc(_pluginHandle, &buffer) != 0;
             }
 
-            // Pass-through any extra channels that the plugin did not process.
-            for (int ch = _pluginChannels; ch < Math.Min(numChannels, outputs.Length); ch++)
-                inputs[ch].AsSpan(0, numSamples).CopyTo(outputs[ch]);
-
-            return result;
+            fixed (float* _i = ch < inputs.Length ? inputs[ch].AsSpan(0, frames) : default)
+            fixed (float* _o = outputs[ch].AsSpan(0, frames))
+            {
+                ins[ch] = _i;
+                outs[ch] = _o;
+                return _pinAndProcess(inputs, outputs, ins, outs, ch + 1, count, frames);
+            }
         }
 
         /// <summary>
@@ -266,10 +222,12 @@ namespace OwnVST3Host
         /// <returns>True if successful</returns>
         public unsafe bool SendMidiEvent(byte status, byte data1, byte data2)
         {
-            CheckDisposed();
+            if (!_enter()) return _gone<bool>();
 
             MidiEventC ev = new MidiEventC { status = status, data1 = data1, data2 = data2 };
-            return _processMidiFunc(_pluginHandle, &ev, 1) != 0;
+            bool _ok = _processMidiFunc(_pluginHandle, &ev, 1) != 0;
+            _leave();
+            return _ok;
         }
 
         /// <summary>
@@ -280,13 +238,12 @@ namespace OwnVST3Host
 
         /// <summary>
         /// Same, for the first n events of a buffer the caller keeps — no exact-length array needed.
+        /// False when the plugin's queue is full and some of them were dropped.
         /// </summary>
         public unsafe bool ProcessMidi(ReadOnlySpan<MidiEvent> events)
         {
-            CheckDisposed();
-
-            if (events.IsEmpty)
-                return false;
+            if (events.IsEmpty) return false;
+            if (!_enter()) return _gone<bool>();
 
             const int _chunk = 128;
             MidiEventC* scratch = stackalloc MidiEventC[_chunk];
@@ -308,6 +265,7 @@ namespace OwnVST3Host
                 ok &= _processMidiFunc(_pluginHandle, scratch, n) != 0;
             }
 
+            _leave();
             return ok;
         }
 
@@ -435,8 +393,10 @@ namespace OwnVST3Host
         {
             get
             {
-                CheckDisposed();
-                return _getLatencySamplesFunc != null ? _getLatencySamplesFunc(_pluginHandle) : 0;
+                if (!_enter()) return _gone<int>();
+                int n = _getLatencySamplesFunc != null ? _getLatencySamplesFunc(_pluginHandle) : 0;
+                _leave();
+                return n;
             }
         }
 
@@ -445,8 +405,9 @@ namespace OwnVST3Host
         /// </summary>
         public void SetTempo(double bpm)
         {
-            CheckDisposed();
+            if (!_enter()) { _gone<bool>(); return; }
             if (_setTempoFunc != null) _setTempoFunc(_pluginHandle, bpm);
+            _leave();
         }
 
         /// <summary>
@@ -454,8 +415,9 @@ namespace OwnVST3Host
         /// </summary>
         public void SetTransportState(bool isPlaying)
         {
-            CheckDisposed();
+            if (!_enter()) { _gone<bool>(); return; }
             if (_setTransportStateFunc != null) _setTransportStateFunc(_pluginHandle, isPlaying ? (byte)1 : (byte)0);
+            _leave();
         }
 
         /// <summary>
@@ -465,8 +427,9 @@ namespace OwnVST3Host
         /// </summary>
         public void SetBypass(bool bypassed)
         {
-            CheckDisposed();
+            if (!_enter()) { _gone<bool>(); return; }
             if (_setBypassFunc != null) _setBypassFunc(_pluginHandle, bypassed ? (byte)1 : (byte)0);
+            _leave();
         }
 
         /// <summary>
@@ -474,8 +437,9 @@ namespace OwnVST3Host
         /// </summary>
         public void ResetTransportPosition()
         {
-            CheckDisposed();
+            if (!_enter()) { _gone<bool>(); return; }
             if (_resetTransportPositionFunc != null) _resetTransportPositionFunc(_pluginHandle);
+            _leave();
         }
 
         /// <summary>
@@ -524,14 +488,15 @@ namespace OwnVST3Host
         }
 
         /// <summary>
-        /// Process idle events - should be called periodically from UI thread.
-        /// This is essential for proper popup menu handling on all platforms,
-        /// especially when running with a separate audio thread.
+        /// Only for programs without a UI loop on macOS (console apps, services): call it about 30 times a
+        /// second from the thread that loads the plugin. Restart requests, controller updates and events
+        /// come from there. Everywhere else the library has its own timer and this does nothing.
         /// </summary>
         public void ProcessIdle()
         {
-            CheckDisposed();
+            if (!_enter()) { _gone<bool>(); return; }
             if (_processIdleFunc != null) _processIdleFunc(_pluginHandle);
+            _leave();
         }
 
         /// <summary>
@@ -558,8 +523,10 @@ namespace OwnVST3Host
         {
             get
             {
-                CheckDisposed();
-                return _isEditorOpenFunc != null && _isEditorOpenFunc(_pluginHandle) != 0;
+                if (!_enter()) return _gone<bool>();
+                bool _open = _isEditorOpenFunc != null && _isEditorOpenFunc(_pluginHandle) != 0;
+                _leave();
+                return _open;
             }
         }
 

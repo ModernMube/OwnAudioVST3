@@ -37,8 +37,8 @@ namespace OwnVST3Host.NativeWindow
             _getEditorSizeAsync = () => Task.FromResult(_vst3Wrapper.GetEditorSize());
         }
 
-        /// <summary>Whether we opened the editor and have not closed it since.</summary>
-        public bool IsOpen => _nativeOwnsWindow;
+        /// <summary>Whether the editor we opened is still there, the user may have closed it since.</summary>
+        public bool IsOpen => _nativeOwnsWindow && _vst3Wrapper.EditorIsUp;
 
         /// <summary>Gets a value indicating whether the editor is open.</summary>
         public bool IsEditorOpen => IsOpen;

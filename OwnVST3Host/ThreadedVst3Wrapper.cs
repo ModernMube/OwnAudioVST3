@@ -36,9 +36,7 @@ file static class Win32Pump
     [DllImport("user32.dll")]
     internal static extern IntPtr DispatchMessage(ref MSG lpmsg);
 
-    // OLE inicializáció – szükséges a JUCE és egyéb COM/UI-alapú pluginoknál
-    // (vágólap, Drag & Drop, ActiveX, OLE objektumok).
-    // Az STA + CoInitialize önmagában nem elegendő; OleInitialize hívása szükséges.
+    // Clipboard, drag & drop, ActiveX: JUCE plugins need all of OLE, CoInitialize is not enough
     [DllImport("ole32.dll")]
     internal static extern int OleInitialize(IntPtr pvReserved);
 
@@ -68,8 +66,11 @@ file static class Win32Pump
 ///   Loaded    → Error     : InitializeAsync fails
 ///   Ready     ↔ Processing: ProcessAudio entry/exit (audio thread only)
 ///   Any       → NotLoaded : Dispose
+///
+/// After Dispose the audio, MIDI, parameter and transport calls do nothing and return false,
+/// so an audio thread that has not heard of it yet is fine.
 /// </summary>
-public sealed class ThreadedVst3Wrapper : IDisposable
+public sealed class ThreadedVst3Wrapper : IDisposable, IAsyncDisposable
 {
     private readonly OwnVst3Wrapper _inner;
     private readonly Thread _pluginThread;
@@ -77,11 +78,14 @@ public sealed class ThreadedVst3Wrapper : IDisposable
     private readonly AutoResetEvent _cmdReady = new(false);
 
     private volatile bool _disposed;
+    private volatile bool _threadDone;
+    private int _disposing;
+    private int _handedOver;
 
     private int _state = (int)VstPluginState.NotLoaded;
 
-    private volatile int _actualIn = 2;
-    private volatile int _actualOut = 2;
+    private readonly HostEvent[] _eventScratch = new HostEvent[64];
+    private EventHandler<HostEvent>? _pluginEvent;
 
     #region Public state API – safe to read from any thread, zero allocation.
 
@@ -120,6 +124,7 @@ public sealed class ThreadedVst3Wrapper : IDisposable
     public ThreadedVst3Wrapper(string? dllPath = null)
     {
         _inner = dllPath != null ? new OwnVst3Wrapper(dllPath) : new OwnVst3Wrapper();
+        _inner.QuietAfterDispose = true;
 
         _pluginThread = new Thread(PluginThreadProc)
         {
@@ -141,9 +146,7 @@ public sealed class ThreadedVst3Wrapper : IDisposable
         PostCommand(() =>
         {
             bool ok = _inner.LoadPlugin(pluginPath);
-            Interlocked.Exchange(ref _state, ok
-                ? (int)VstPluginState.Loaded
-                : (int)VstPluginState.Error);
+            _setState(ok ? VstPluginState.Loaded : VstPluginState.Error);
             return ok;
         });
 
@@ -155,9 +158,7 @@ public sealed class ThreadedVst3Wrapper : IDisposable
         PostCommand(() =>
         {
             bool ok = _inner.LoadPluginAt(pluginPath, subIndex);
-            Interlocked.Exchange(ref _state, ok
-                ? (int)VstPluginState.Loaded
-                : (int)VstPluginState.Error);
+            _setState(ok ? VstPluginState.Loaded : VstPluginState.Error);
             return ok;
         });
 
@@ -171,16 +172,7 @@ public sealed class ThreadedVst3Wrapper : IDisposable
         PostCommand(() =>
         {
             bool ok = _inner.Initialize(sampleRate, maxBlockSize);
-            if (ok)
-            {
-                _actualIn = _inner.ActualInputChannels;
-                _actualOut = _inner.ActualOutputChannels;
-                Interlocked.Exchange(ref _state, (int)VstPluginState.Ready);
-            }
-            else
-            {
-                Interlocked.Exchange(ref _state, (int)VstPluginState.Error);
-            }
+            _setState(ok ? VstPluginState.Ready : VstPluginState.Error);
             return ok;
         });
 
@@ -226,15 +218,14 @@ public sealed class ThreadedVst3Wrapper : IDisposable
     #endregion
 
     /// <summary>
-    /// Sets a parameter value from the UI thread. Goes straight into the native host's
-    /// lock-free queue, which the plugin drains on its next block.
+    /// Sets a parameter value, any thread. The plugin gets it with its next block, however many
+    /// were set in the meantime; the last value wins.
     /// </summary>
     public void SetParameter(int paramId, double value) => _inner.SetParameter(paramId, value);
 
     /// <summary>
     /// Sets a parameter value synchronously on the dedicated plugin thread.
-    /// Unlike SetParameter (which enqueues to the audio-thread SPSC queue), this call
-    /// executes on the same thread used for plugin initialization and GetAllParametersAsync,
+    /// Unlike SetParameter, this call executes on the same thread used for plugin initialization and GetAllParametersAsync,
     /// ensuring that the native controller state is updated immediately and is visible
     /// to subsequent GetParameterAt reads without requiring a processAudio cycle.
     /// Use this for non-realtime operations such as project state restoration.
@@ -275,26 +266,17 @@ public sealed class ThreadedVst3Wrapper : IDisposable
     ///
     /// Thread safety:
     ///   • Atomically transitions Ready → Processing before touching any native state,
-    ///     and restores Ready on exit. Concurrent Dispose() is safe: if the native
-    ///     library is freed while this method is still running, Dispose() spins
-    ///     briefly until the state leaves Processing before releasing resources.
+    ///     and restores Ready on exit. Concurrent Dispose() is safe: the plugin is only
+    ///     destroyed after the block that is under way.
     ///   • Returns false immediately if the plugin is not in Ready state (e.g. not
     ///     yet initialized, error, or already disposed).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool ProcessAudio(float[][] inputs, float[][] outputs, int numChannels, int numSamples)
     {
-        if (_disposed) return false;
-
         if (Interlocked.CompareExchange(ref _state, (int)VstPluginState.Processing, (int)VstPluginState.Ready)
             != (int)VstPluginState.Ready)
             return false;
-
-        if (_disposed)
-        {
-            Interlocked.Exchange(ref _state, (int)VstPluginState.NotLoaded);
-            return false;
-        }
 
         try
         {
@@ -322,13 +304,72 @@ public sealed class ThreadedVst3Wrapper : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool ProcessMidi(ReadOnlySpan<MidiEvent> events) => _inner.ProcessMidi(events);
 
+    /// <summary>Automation point inside the next block, see <see cref="OwnVst3Wrapper.SetParameterAt"/>.</summary>
+    public bool SetParameterAt(int index, double value, int sampleOffset) =>
+        _inner.SetParameterAt(index, value, sampleOffset);
+
+    /// <summary>The plugin's own notes, right after ProcessAudio on the same thread.</summary>
+    public int ReadMidiOutput(Span<MidiEvent> events) => _inner.ReadMidiOutput(events);
+
+    /// <summary>
+    /// Processing latency in samples right now. Changes at runtime with some plugins, PluginEvent tells when.
+    /// </summary>
+    public int LatencySamples => _inner.LatencySamples;
+
+    #endregion
+
+    #region Events from the plugin
+
+    /// <summary>
+    /// Edits in the plugin's own window, latency and parameter list changes, unsaved state, editor closed.
+    /// Comes on a background thread, about 30 times a second at most, and costs nothing without a subscriber.
+    /// </summary>
+    public event EventHandler<HostEvent> PluginEvent
+    {
+        add
+        {
+            lock (_eventScratch)
+            {
+                bool _first = _pluginEvent == null;
+                _pluginEvent += value;
+                if (!_first || _disposed) return;
+
+                _inner.PollEvents(Span<HostEvent>.Empty);
+                HostEventPump.Add(this);
+            }
+        }
+        remove
+        {
+            lock (_eventScratch)
+            {
+                if (_pluginEvent == null) return;
+                _pluginEvent -= value;
+                if (_pluginEvent == null) HostEventPump.Remove(this);
+            }
+        }
+    }
+
+    internal void PumpEvents()
+    {
+        int n;
+        do
+        {
+            n = _inner.PollEvents(_eventScratch);
+            for (int i = 0; i < n; i++)
+            {
+                try { _pluginEvent?.Invoke(this, _eventScratch[i]); }
+                catch (Exception ex) { Console.WriteLine($"[ThreadedVst3Wrapper] PluginEvent handler: {ex.Message}"); }
+            }
+        } while (n == _eventScratch.Length);
+    }
+
     #endregion
 
     #region Editor / idle these must stay on the caller thread (see VstEditorController).
 
     /// <summary>
-    /// Calls VST ProcessIdle. Invoked from the dedicated idle thread in VstEditorController.
-    /// Safe to call from any thread (no cross-thread marshalling needed here).
+    /// Not needed with a UI loop around, see <see cref="OwnVst3Wrapper.ProcessIdle"/>.
+    /// A macOS console app sends it through RunOnPluginThreadAsync.
     /// </summary>
     public void ProcessIdle() => _inner.ProcessIdle();
 
@@ -352,14 +393,28 @@ public sealed class ThreadedVst3Wrapper : IDisposable
             PluginThreadProcWindows();
         else
             PluginThreadProcGeneric();
+
+        _finish();
+    }
+
+    // Dispose and the plugin thread both come by here, whoever is last takes the plugin down
+    private void _finish()
+    {
+        if (Interlocked.Exchange(ref _handedOver, 1) == 0) return;
+
+        _inner.Dispose();
+        _cmdReady.Dispose();
+        Interlocked.Exchange(ref _state, (int)VstPluginState.NotLoaded);
+    }
+
+    private void _setState(VstPluginState state)
+    {
+        if (!_disposed) Interlocked.Exchange(ref _state, (int)state);
+        if (_disposed) Interlocked.Exchange(ref _state, (int)VstPluginState.NotLoaded);
     }
 
     private void PluginThreadProcWindows()
     {
-        // Az OleInitialize elvégzi a teljes COM + OLE inicializációt az STA szálra.
-        // Ez tartalmaz mindent, amit a CoInitialize(Ex) nyújt, PLUSZ a szükséges
-        // OLE alrendszereket (vágólap, Drag & Drop, OLE objektumok) — amelyekre a
-        // JUCE alapú pluginok (pl. TDR Nova) támaszkodnak a belső ablakaik WndProc-jaiban.
         Win32Pump.OleInitialize(IntPtr.Zero);
         try
         {
@@ -386,12 +441,11 @@ public sealed class ThreadedVst3Wrapper : IDisposable
                 }
             }
 
+            _threadDone = true;
             DrainCommandQueue();
         }
         finally
         {
-            // Mindig párosítani kell az OleInitialize-t az OleUninitialize-vel,
-            // még akkor is, ha a szál kivétellel zárult le.
             Win32Pump.OleUninitialize();
         }
     }
@@ -403,6 +457,7 @@ public sealed class ThreadedVst3Wrapper : IDisposable
             _cmdReady.WaitOne();
             DrainCommandQueue();
         }
+        _threadDone = true;
         DrainCommandQueue();
     }
 
@@ -421,10 +476,17 @@ public sealed class ThreadedVst3Wrapper : IDisposable
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
         _cmdQueue.Enqueue(() =>
         {
-            try { tcs.SetResult(operation()); }
+            try
+            {
+                ObjectDisposedException.ThrowIf(_disposed, nameof(ThreadedVst3Wrapper));
+                tcs.SetResult(operation());
+            }
             catch (Exception ex) { tcs.SetException(ex); }
         });
-        _cmdReady.Set();
+
+        //Nobody left to run it, but whoever awaits it still gets an answer
+        if (_threadDone) DrainCommandQueue();
+        else try { _cmdReady.Set(); } catch (ObjectDisposedException) { DrainCommandQueue(); }
         return tcs.Task;
     }
 
@@ -437,24 +499,25 @@ public sealed class ThreadedVst3Wrapper : IDisposable
 
     #endregion
 
+    /// <summary>
+    /// Waits for the block and the command under way, then destroys the plugin. Commands still queued fail
+    /// with ObjectDisposedException. A plugin that takes longer than 2 s is taken down by its own thread later on.
+    /// </summary>
     public void Dispose()
     {
-        if (_disposed) return;
+        if (Interlocked.Exchange(ref _disposing, 1) != 0) return;
+
         _disposed = true;
-
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        while (Volatile.Read(ref _state) == (int)VstPluginState.Processing
-               && sw.ElapsedMilliseconds < 100)
-            Thread.SpinWait(20);
-
+        lock (_eventScratch) { if (_pluginEvent != null) HostEventPump.Remove(this); }
         Interlocked.Exchange(ref _state, (int)VstPluginState.NotLoaded);
 
         _cmdReady.Set(); // wake the plugin thread so it can observe _disposed = true
-        if (!_pluginThread.Join(2000))
-            Console.WriteLine("[ThreadedVst3Wrapper] Plugin thread did not stop within 2 s.");
+        if (Thread.CurrentThread != _pluginThread) _pluginThread.Join(2000);
 
-        _inner.Dispose();
-        _cmdReady.Dispose();
+        _finish();
         GC.SuppressFinalize(this);
     }
+
+    /// <summary>Dispose off the calling thread, so a UI thread stays free for the plugin's teardown.</summary>
+    public ValueTask DisposeAsync() => new ValueTask(Task.Run(Dispose));
 }

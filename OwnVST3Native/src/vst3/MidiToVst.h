@@ -29,8 +29,12 @@ struct MidiMapTable
     }
 };
 
-enum class MidiConversion { None, Event, Parameter };
+enum class MidiConversion { None, Event, Parameter, Program };
 
+// Program: value is the program number, 0..127
 MidiConversion ownvst3_convertMidi(const MidiEventC& in, int blockSize, const MidiMapTable& map,
                                    Steinberg::Vst::Event& event,
                                    Steinberg::Vst::ParamID& param, double& value) noexcept;
+
+// the way back, for what a plugin plays itself. false: nothing a MIDI cable could carry
+bool ownvst3_convertToMidi(const Steinberg::Vst::Event& in, MidiEventC& out) noexcept;

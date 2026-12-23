@@ -1,6 +1,7 @@
 #pragma once
 
 #include "IPluginBackend.h"
+#include "AudioBuffers.h"
 #include "DelayLine.h"
 #include "MpscQueue.h"
 #include "StringCache.h"
@@ -38,10 +39,13 @@ public:
     int    getParameterCount() const;
     bool   getParameterAt(int index, VST3ParameterC* outParam);
     void   setParameter(int paramId, double value);
+    bool   setParameterAt(int paramId, double value, int sampleOffset);
     double getParameter(int paramId) const;
 
     bool processAudio(float** inputs, float** outputs, int numChannels, int numSamples);
     bool processMidi(const MidiEventC* events, int count);
+    int  readMidiOutput(MidiEventC* out, int max);
+    int  pollEvents(HostEventC* out, int max);
 
     void setTempo(double bpm);
     void setTransportState(bool playing);
@@ -61,34 +65,47 @@ public:
     bool setState(const uint8_t* data, int length);
 
 private:
-    void parkAudioThread();
-    void unparkAudioThread();
-    bool processBody(float** inputs, float** outputs, int numChannels, int numSamples);
+    static constexpr int kQueue = 1024;
 
+    bool processBody(float** inputs, float** outputs, int numChannels, int numSamples);
+    void setupDryPath();
+    void dropQueued();
+
+    // Runs fn(backend) unless it is just being loaded or destroyed. Only for calls that cannot block
+    template <typename T, typename Fn>
+    T ask(T otherwise, Fn&& fn) const
+    {
+        AudioGate::Pass pass(_life);
+        return pass && _backend ? fn(*_backend) : otherwise;
+    }
+
+    BackendHost                     _host;      // the backend points into it, so it goes last
+    mutable AudioGate               _life;
     std::unique_ptr<IPluginBackend> _backend;
 
-    MpscQueue<ParamChange, 1024> _paramQueue;
-    MpscQueue<MidiEventC, 1024>  _midiQueue;
+    MpscQueue<ParamChange, kQueue> _timedParams;
+    MpscQueue<MidiEventC, kQueue>  _midiQueue;
 
-    ParamChange _pendingParams[1024 + 1];
-    MidiEventC  _pendingMidi[1024];
-    DelayLine   _bypassDelay;
-    std::vector<float>  _bypassScratch;
+    ParamChange   _pendingParams[kQueue];
+    MidiEventC    _pendingMidi[kQueue];
+    MidiOutBuffer _midiOut;
+
+    DelayLine           _bypassDelay;
+    ChannelBuffers      _scratch;
     std::vector<float*> _bypassOut;
+    float*              _monoMix = nullptr;
 
-    double _sampleRate = 44100.0;
-    int    _blockSize  = 0;
+    double           _sampleRate = 44100.0;
+    std::atomic<int> _blockSize { 0 };
 
-    std::atomic<double>  _bpm       { 120.0 };
-    std::atomic<bool>    _playing   { false };
-    std::atomic<int64_t> _samplePos { 0 };
+    std::atomic<double> _bpm      { 120.0 };
+    std::atomic<bool>   _playing  { false };
+    std::atomic<bool>   _rewind   { false };
+    std::atomic<bool>   _bypassed { false };
 
-    std::atomic<bool> _bypassed     { false };
-    bool              _bypassActive = false;
-
-    std::atomic<bool> _reconfiguring { false };
-    std::atomic<int>  _inProcess     { 0 };
-    std::atomic<bool> _disposed      { false };
+    // audio thread
+    BlockContext _transport;
+    bool         _bypassActive = false;
 
     StringCache _strings;
 };

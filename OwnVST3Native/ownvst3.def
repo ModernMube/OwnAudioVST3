@@ -52,3 +52,6 @@ EXPORTS
     OwnPlugin_GetIdentifier
     OwnPlugin_AttachEditorToView
     OwnPlugin_DetachEditor
+    OwnPlugin_PollEvents
+    OwnPlugin_SetParameterAt
+    OwnPlugin_ReadMidiOutput

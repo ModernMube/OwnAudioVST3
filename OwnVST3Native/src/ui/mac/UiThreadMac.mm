@@ -18,9 +18,26 @@ namespace
     std::atomic<int> s_mainLoop { 0 };
     std::mutex       s_probeMutex;
 
+    // a plugin that throws takes down its own call, not the host
+    template <typename Fn>
+    bool survives(Fn&& fn)
+    {
+        @try        { fn(); return true; }
+        @catch (...) { return false; }
+    }
+
+    // a mode means somebody is inside the main run loop, however busy it is right now
+    bool mainLoopRunning()
+    {
+        CFRunLoopMode mode = CFRunLoopCopyCurrentMode(CFRunLoopGetMain());
+        if (mode) CFRelease(mode);
+        return mode != nullptr;
+    }
+
     bool mainLoopAlive()
     {
         if (s_mainLoop.load(std::memory_order_acquire) == 1) return true;
+        if (mainLoopRunning()) { s_mainLoop.store(1, std::memory_order_release); return true; }
 
         std::lock_guard<std::mutex> lock(s_probeMutex);
         if (s_mainLoop.load(std::memory_order_acquire) == 0)
@@ -51,7 +68,7 @@ namespace
     void timerFired(CFRunLoopTimerRef, void* info)
     {
         auto* t = static_cast<Timer*>(info);
-        if (t->fn) t->fn();
+        if (t->fn) survives(t->fn);
     }
 }
 
@@ -71,12 +88,12 @@ namespace UiThread
     {
         if (isCurrent() || !mainLoopAlive())
         {
-            fn();
+            survives(fn);
             return;
         }
 
         dispatch_sync_f(dispatch_get_main_queue(), const_cast<std::function<void()>*>(&fn),
-                        [](void* ctx) { (*static_cast<std::function<void()>*>(ctx))(); });
+                        [](void* ctx) { survives(*static_cast<std::function<void()>*>(ctx)); });
     }
 
     void post(std::function<void()> fn)
@@ -84,7 +101,7 @@ namespace UiThread
         auto* heap = new std::function<void()>(std::move(fn));
         dispatch_async_f(dispatch_get_main_queue(), heap, [](void* ctx) {
             auto* f = static_cast<std::function<void()>*>(ctx);
-            (*f)();
+            survives(*f);
             delete f;
         });
     }
@@ -135,7 +152,6 @@ namespace UiThread
 
     bool guarded(void (*fn)(void*), void* ctx)
     {
-        fn(ctx);
-        return true;
+        return survives([&] { fn(ctx); });
     }
 }

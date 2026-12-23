@@ -38,6 +38,14 @@ namespace OwnVST3Host
             public int sampleOffset;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct HostEventC
+        {
+            public int type;
+            public int paramIndex;
+            public double value;
+        }
+
         #endregion
     }
 
