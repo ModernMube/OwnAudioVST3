@@ -866,13 +866,27 @@ namespace
 
         void readParameters() { useTable(makeTable()); }
 
+        // Apple's units add read-only meters a while after they were initialized. The list a host saw at
+        // load time must not depend on who was faster, so those stay out
+        NSArray<AUParameter*>* knownParameters() const
+        {
+            NSArray<AUParameter*>* all = _au.parameterTree.allParameters ?: @[];
+            const auto* old = _table.load(std::memory_order_acquire);
+            if (!old) return all;
+
+            NSMutableArray<AUParameter*>* known = [NSMutableArray arrayWithCapacity:all.count];
+            for (AUParameter* p in all)
+                if ((p.flags & kAudioUnitParameterFlag_IsWritable) || old->byAddress.count(p.address)) [known addObject:p];
+            return known;
+        }
+
         std::unique_ptr<AuParamTable> makeTable()
         {
             _v2 = nullptr;
             if (@available(macOS 11.0, iOS 14.0, *))
                 if ([_au isKindOfClass:[AUAudioUnitV2Bridge class]]) _v2 = ((AUAudioUnitV2Bridge*)_au).audioUnit;
 
-            auto next = std::make_unique<AuParamTable>(_au.parameterTree.allParameters ?: @[]);
+            auto next = std::make_unique<AuParamTable>(knownParameters());
             int i = 0;
 
             for (AUParameter* p in next->params)
