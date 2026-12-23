@@ -46,6 +46,7 @@ namespace
         P_OutFlush,     // out: denormals are flushed to zero
         P_OutAligned,   // out: all main channel buffers sit on 64 bytes
         P_OutActivated, // out: setActive(true) count / 100
+        P_Echo,         // answers every setActive(true) with one more request: 0.5 from in there, 1 a while later
         P_FirstPlain
     };
 
@@ -102,6 +103,7 @@ namespace
             {
                 _latency = _wantedLatency.load();
                 ++_activated;
+                if (_echo == 1) getComponentHandler()->restartComponent(kLatencyChanged | kIoChanged);
                 if (_goMono)
                 {
                     _goMono = false;
@@ -153,6 +155,18 @@ namespace
                     }
                     break;
                 }
+                case P_Echo:
+                    _echo = static_cast<int>(std::lround(v * 2));
+                    break;
+
+                case P_OutActivated:    // the host brings the count here once audio has run again
+                    if (_echo == 2 && _activationsSeen != _activated)
+                    {
+                        _activationsSeen = _activated;
+                        host->restartComponent(kLatencyChanged);
+                    }
+                    break;
+
                 case P_GoMono:
                     if (v < 0.5 || _monoOnly) break;
                     FCast<AudioBus>(audioInputs[0].get())->setArrangement(SpeakerArr::kMono);
@@ -296,6 +310,8 @@ namespace
         std::atomic<int>  _activated     { 0 };
         std::atomic<bool> _goMono        { false };
         bool              _monoOnly;
+        int               _echo = 0;
+        int               _activationsSeen = 0;
         bool              _inSetState = false;
     };
 }

@@ -1,3 +1,8 @@
+## OwnAudioVst 2.2.1
+
+### Fixes
+- **VST3: a second latency change shortly after the first is no longer lost.** When a plugin asked for another latency or bus change within about 300 ms of the previous one, 2.2.0 took it for an echo of the first and dropped it for good: `LatencySamples` and the bypass delay kept the old value and no `LatencyChanged` event came. Such a request now waits until the 300 ms are over and is then always served. A plugin that answers every restart with the same request again is served at growing intervals, so it cannot chop up the audio.
+
 ## OwnAudioVst 2.2.0 – the host behaves like a DAW
 
 The 52 existing native exports and the C# API are unchanged, everything new is additive.

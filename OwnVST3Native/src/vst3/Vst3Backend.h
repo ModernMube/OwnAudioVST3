@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -107,6 +108,7 @@ private:
     void stopProcessing();
     void onIdle();
     void serveRestart(Steinberg::int32 flags);
+    bool sameLayout() const;
     void flushParameters();
     void collectOutputParameters();
 
@@ -168,7 +170,11 @@ private:
     bool                                  _attached     = false;
 
     std::atomic<Steinberg::int32> _restartFlags { 0 };
-    int                           _settling = 0;     // idle ticks since the last restart
+    std::atomic<std::thread::id>  _activating { std::thread::id() };    // the thread that is in setActive(true) right now
+    Steinberg::int32              _announced = 0;    // what the plugin asked for from in there
+    Steinberg::int32              _held      = 0;    // asked for too soon, served once _settledAt has passed
+    int64_t                       _settledAt = INT64_MIN;
+    int64_t                       _settleMs  = 0;
     bool                          _inIdle   = false;
     IdleTicker::Id                _ticker = 0;
 };

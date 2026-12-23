@@ -21,7 +21,7 @@ namespace
     constexpr int kMaxBlock = 512;
 
     // see the P_ list in HostProbe.cpp
-    enum { P_Latency = 1, P_Rename = 3, P_Edit = 4, P_FirstPlain = 15, P_Count = 3000 };
+    enum { P_Latency = 1, P_Rename = 3, P_Edit = 4, P_FirstPlain = 16, P_Count = 3000 };
 
     std::atomic<bool> s_stop { false };
     std::atomic<int>  s_failures { 0 };

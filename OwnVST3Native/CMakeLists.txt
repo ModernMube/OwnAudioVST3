@@ -17,7 +17,7 @@ endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 project(ownvst3
-    VERSION 2.2.0
+    VERSION 2.2.1
     DESCRIPTION "VST3 / AudioUnit host library exposing a stable C API for .NET P/Invoke."
     LANGUAGES C CXX
 )

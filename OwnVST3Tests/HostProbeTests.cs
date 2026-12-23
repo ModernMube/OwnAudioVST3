@@ -16,7 +16,7 @@ namespace OwnVST3Tests
         // Same order as the P_ enum in HostProbe.cpp
         private const int Gain = 0, Latency = 1, Nan = 2, Rename = 3, Edit = 4, GoMono = 5, Target = 6, Program = 7, Cc1 = 8,
                           OutSilent = 9, OutPpq = 10, OutCont = 11, OutFlush = 12, OutAligned = 13,
-                          OutActivated = 14, FirstPlain = 15;
+                          OutActivated = 14, Echo = 15, FirstPlain = 16;
 
         private static OwnVst3Wrapper _probe(int subIndex = 0, int block = Block) =>
             TestEnv.Load("hostprobe", subIndex, 48000, block);
@@ -120,6 +120,74 @@ namespace OwnVST3Tests
                 var _out = _run(p, 0.5f, 0.5f);
                 Assert.AreEqual(0f, _out[0][127]);
                 Assert.AreEqual(0.5f, _out[0][128]);
+            }
+        }
+
+        /// <summary>
+        /// The new latency shows after the next setActive only, so a second request looks just like the first one.
+        /// 2.2.0 threw it away when it came within 300 ms.
+        /// </summary>
+        [TestMethod]
+        public void LatencyChangesInQuickSuccessionAllArrive()
+        {
+            using (var p = _probe())
+            {
+                foreach (int _wanted in new[] { 128, 256, 64, 512 })
+                {
+                    p.SetParameter(Latency, _wanted / 1024.0);
+                    Assert.IsTrue(_until(p, () => p.LatencySamples == _wanted), $"wanted {_wanted}, still at {p.LatencySamples}");
+                }
+
+                p.SetBypass(true);
+                for (int i = 0; i < 4; i++) _run(p);
+                var _out = _run(p, 0.5f, 0.5f);
+                Assert.AreEqual(0f, _out[0][Block - 1]);
+                _run(p);
+                Assert.AreEqual(0.5f, _run(p)[0][0], "the dry path follows");
+            }
+        }
+
+        [TestMethod]
+        public void SubscriberHearsTheLastOfTwoLatencies()
+        {
+            using (var p = _probe())
+            {
+                var _events = new HostEvent[16];
+                var _heard = new List<double>();
+                p.PollEvents(Span<HostEvent>.Empty);
+
+                p.SetParameter(Latency, 128 / 1024.0);
+                Assert.IsTrue(_until(p, () => p.LatencySamples == 128));
+                p.SetParameter(Latency, 256 / 1024.0);
+                _until(p, () =>
+                {
+                    int n = p.PollEvents(_events);
+                    for (int i = 0; i < n; i++) if (_events[i].Type == HostEventType.LatencyChanged) _heard.Add(_events[i].Value);
+                    return _heard.Contains(256.0);
+                });
+                Assert.AreEqual(256.0, _heard.LastOrDefault());
+            }
+        }
+
+        /// <summary>A plugin that answers every restart with the next request must not chop up the audio, and still gets its real changes.</summary>
+        [TestMethod]
+        [DataRow(0.5, 1, DisplayName = "from within setActive")]
+        [DataRow(1.0, 4, DisplayName = "a while later")]
+        public void RestartEchoDiesDown(double echo, int most)
+        {
+            using (var p = _probe())
+            {
+                p.SetParameter(Echo, echo);
+                p.SetParameter(Latency, 128 / 1024.0);
+                Assert.IsTrue(_until(p, () => p.LatencySamples == 128));
+
+                var _clock = System.Diagnostics.Stopwatch.StartNew();
+                _until(p, () => _clock.ElapsedMilliseconds > 1500);
+                int _restarts = (int)Math.Round(p.GetParameter(OutActivated) * 100) - 1;
+                Assert.IsTrue(_restarts <= most, $"{_restarts} restarts in 1.5 s");
+
+                p.SetParameter(Latency, 256 / 1024.0);
+                Assert.IsTrue(_until(p, () => p.LatencySamples == 256), "a real change after the echo");
             }
         }
 

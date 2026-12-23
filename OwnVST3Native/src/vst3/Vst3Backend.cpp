@@ -35,7 +35,8 @@ namespace
         return nullptr;
     }
 
-    constexpr int     kSettleTicks  = 10;
+    constexpr int64_t kSettleMs     = 300;      // between two restarts that look alike
+    constexpr int64_t kSettleMaxMs  = 60000;
     constexpr int64_t kEngineIdleMs = 100;      // no block for this long: nobody is processing
 
     int64_t nowMs()
@@ -334,19 +335,38 @@ void Vst3Backend::stopProcessing()
     _active     = false;
 }
 
-// Latency is only valid after setActive(true). Plugins like to announce it from in there as well,
-// and what they announced is just what gets read here.
+// Latency is only valid after setActive(true), so whatever asked for it until now is served by this one.
+// Plugins like to announce it from in there as well, and that is just what gets read here.
 bool Vst3Backend::startProcessing()
 {
-    if (_component->setActive(true) != kResultOk) return false;
-    _active = true;
+    constexpr int32 kLatency = kLatencyChanged;
+    _restartFlags.fetch_and(~kLatency, std::memory_order_acq_rel);
+    _held &= ~kLatency;
 
-    _processor->setProcessing(true);
-    _processing = true;
+    _announced = 0;
+    _activating.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    _active = _component->setActive(true) == kResultOk;
+    if (_active) _processor->setProcessing(true);
+    _activating.store(std::thread::id(), std::memory_order_relaxed);
+    _processing = _active;
 
-    _restartFlags.fetch_and(~static_cast<int32>(kLatencyChanged), std::memory_order_acq_rel);
+    if (_active) _announced &= ~kLatency;
+    if (sameLayout()) _announced &= ~static_cast<int32>(kIoChanged);
+    _restartFlags.fetch_or(_announced, std::memory_order_acq_rel);
+    if (!_active) return false;
+
     _latency.store(static_cast<int>(_processor->getLatencySamples()), std::memory_order_relaxed);
     return true;
+}
+
+// Do the plugin's buses still look like the ones the buffers were made for?
+bool Vst3Backend::sameLayout() const
+{
+    auto same = [this](BusDirection dir, const std::vector<AudioBusBuffers>& buses, int main) {
+        const int32 count = _component->getBusCount(kAudio, dir);
+        return count == static_cast<int32>(buses.size()) && (count > 0 ? busChannels(_component, dir, 0) : 0) == main;
+    };
+    return same(kInput, _inBuses, inputChannels()) && same(kOutput, _outBuses, outputChannels());
 }
 
 // Bus 0 gets real channels. The inactive ones share a single channel per direction: a multi-out
@@ -615,7 +635,8 @@ void Vst3Backend::endEdit(ParamID id)
 
 void Vst3Backend::restartComponent(int32 flags)
 {
-    _restartFlags.fetch_or(flags, std::memory_order_acq_rel);
+    if (_activating.load(std::memory_order_relaxed) == std::this_thread::get_id()) _announced |= flags;
+    else _restartFlags.fetch_or(flags, std::memory_order_acq_rel);
 }
 
 void Vst3Backend::stateDirty()
@@ -634,8 +655,9 @@ void Vst3Backend::onIdle()
         t.toController.drain([&](int i) { _controller->setParamNormalized(t.idOf(i), t.value(i)); });
     }
 
-    if (_settling > 0) --_settling;
-    if (const int32 flags = _restartFlags.exchange(0, std::memory_order_acq_rel)) serveRestart(flags);
+    int32 flags = _restartFlags.exchange(0, std::memory_order_acq_rel);
+    if (_held && nowMs() >= _settledAt) flags |= _held;
+    if (flags) serveRestart(flags);
 
     if (_closePending.exchange(false, std::memory_order_acq_rel))
         closeEditorOnUi();
@@ -650,16 +672,22 @@ void Vst3Backend::serveRestart(int32 flags)
     constexpr int32 kList  = kReloadComponent | kParamTitlesChanged;
     constexpr int32 kMidi  = kList | kMidiCCAssignmentChanged;
 
+    constexpr int32 kCycle = kBuses | kLatencyChanged;
+
     const int latency = latencySamples(), in = inputChannels(), out = outputChannels();
 
-    // answering a restart with the same request, over and over: only a real change counts then
-    auto echo = [&] {
-        return _settling > 0
-            && static_cast<int>(_processor->getLatencySamples()) == latency
-            && (_component->getBusCount(kAudio, kInput)  > 0 ? busChannels(_component, kInput, 0)  : 0) == in
-            && (_component->getBusCount(kAudio, kOutput) > 0 ? busChannels(_component, kOutput, 0) : 0) == out;
-    };
-    const bool cycle = _active && (flags & (kBuses | kLatencyChanged)) && !echo();
+    // Some plugins answer a restart with the same request. It may as well be a new change, which the
+    // plugin need not show before the next setActive(true): so it waits a little, but it is never dropped
+    if (_active && (flags & kCycle) && nowMs() < _settledAt
+        && static_cast<int>(_processor->getLatencySamples()) == latency && sameLayout())
+    {
+        _held |= flags & kCycle;
+        flags &= ~kCycle;
+        if (!flags) return;
+    }
+    const bool cycle  = _active && (flags & kCycle);
+    const bool waited = _held != 0;
+    if (flags & kCycle) { flags |= _held; _held = 0; }
 
     if (cycle || (flags & kMidi))
     {
@@ -675,7 +703,11 @@ void Vst3Backend::serveRestart(int32 flags)
                 allocate(_maxBlock);
             }
             startProcessing();
-            _settling = kSettleTicks;
+
+            // waited for nothing: an echo, and each one waits twice as long as the one before
+            const bool changed = latencySamples() != latency || inputChannels() != in || outputChannels() != out;
+            _settleMs  = waited && !changed ? std::min(_settleMs * 2, kSettleMaxMs) : kSettleMs;
+            _settledAt = nowMs() + _settleMs;
         }
         if (flags & kList) readParameters();
         if (flags & kMidi) buildMidiMap();
