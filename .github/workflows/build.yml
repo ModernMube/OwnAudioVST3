@@ -54,86 +54,40 @@ jobs:
             native_tests: true
             api_tests: true
 
-          # Linux x64
+          # Linux, both in Ubuntu 22.04: the glibc of the build machine is the oldest one
+          # the library loads on (2.35 covers Ubuntu 22.04 and Debian 12 upwards)
           - os: ubuntu-latest
             rid: linux-x64
+            container: ubuntu:22.04
             lib_name: libownvst3.so
             cmake_args: ""
             native_tests: true
             api_tests: true
 
-          # Linux ARM64 (cross-compile from x64 runner)
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             rid: linux-arm64
+            container: ubuntu:22.04
             lib_name: libownvst3.so
-            native_tests: false
-            api_tests: false
-            cmake_args: >-
-              -DCMAKE_SYSTEM_NAME=Linux
-              -DCMAKE_SYSTEM_PROCESSOR=aarch64
-              -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc
-              -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++
-              -DCMAKE_FIND_ROOT_PATH=/usr/aarch64-linux-gnu
-              -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER
-              -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY
-              -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY
+            cmake_args: ""
+            native_tests: true
+            api_tests: true
 
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     name: Native – ${{ matrix.rid }}
 
     steps:
+      # ── A bare container: compiler, X11 for the editor window, ICU for .NET ─
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git ca-certificates curl zstd binutils g++ make python3-pip libx11-dev libicu70
+          pip3 install 'cmake>=3.25,<4'      # the VST3 SDK wants a newer one than 22.04 has
+
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      # ── Linux x64 dependencies (X11 for the editor window, nothing else) ─
-      - name: Install Linux x64 dependencies
-        if: matrix.rid == 'linux-x64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libx11-dev
-
-      # ── Linux ARM64 cross-compile dependencies ────────────────────────────
-      - name: Install Linux ARM64 cross-compile toolchain and sysroot
-        if: matrix.rid == 'linux-arm64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build \
-            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            binutils-aarch64-linux-gnu
-
-          # Enable ARM64 packages from ports.ubuntu.com
-          sudo dpkg --add-architecture arm64
-          CODENAME=$(lsb_release -cs)
-          # Write ARM64 source to a separate file so the sed below does not touch it
-          printf 'deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports %s main restricted universe\n' \
-            "$CODENAME" | sudo tee    /etc/apt/sources.list.d/arm64.list
-          printf 'deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports %s-updates main restricted universe\n' \
-            "$CODENAME" | sudo tee -a /etc/apt/sources.list.d/arm64.list
-          printf 'deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports %s-security main restricted universe\n' \
-            "$CODENAME" | sudo tee -a /etc/apt/sources.list.d/arm64.list
-          # Restrict ALL existing sources to amd64 (handles http:// and https://)
-          # Traditional one-line format (sources.list and *.list files)
-          sudo sed -i '/^deb / { /\[arch=/! s/^deb /deb [arch=amd64] / }' /etc/apt/sources.list
-          sudo find /etc/apt/sources.list.d -name '*.list' ! -name 'arm64.list' \
-            -exec sudo sed -i '/^deb / { /\[arch=/! s/^deb /deb [arch=amd64] / }' {} \;
-          # DEB822 format (*.sources files used by Ubuntu 24.04+)
-          for src in /etc/apt/sources.list.d/*.sources; do
-            [ -f "$src" ] || continue
-            sudo awk '
-              /^Architectures:/ { has_arch=1 }
-              /^$/  { if (in_stanza && !has_arch) print "Architectures: amd64"
-                      in_stanza=0; has_arch=0 }
-              /^Types:/ { in_stanza=1 }
-              { print }
-              END   { if (in_stanza && !has_arch) print "Architectures: amd64" }
-            ' "$src" | sudo tee "${src}.tmp" > /dev/null && sudo mv "${src}.tmp" "$src"
-          done
-          # Update: ignore 404 errors from sources that lack arm64 indices;
-          # ports.ubuntu.com arm64 index is still fetched successfully.
-          sudo apt-get update || true
-          # The runner's gcc libs come from a PPA that has no arm64 build; Multi-Arch: same
-          # wants both halves on one version, so the amd64 side steps back to Ubuntu's.
-          sudo apt-get install -y --allow-downgrades libx11-dev:arm64
 
       # ── Dependency sources (VST3 SDK + pugixml), cached outside the build tree ─
       # Only sources are cached: a FetchContent build tree carries the generator
@@ -143,7 +97,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .deps
-          key: src-vst3sdk-3.8.1_84-pugixml-1.15-${{ runner.os }}
+          key: src-vst3sdk-3.8.1_84-pugixml-1.15-${{ runner.os }}-${{ runner.arch }}
 
       - name: Fetch dependency sources
         if: steps.deps-cache.outputs.cache-hit != 'true'
@@ -207,21 +161,55 @@ jobs:
             exit 1
           fi
 
+      # ── Nothing the user would have to install first ──────────────────────
+      - name: Check runtime dependencies
+        shell: bash
+        run: |
+          LIB="artifacts/${{ matrix.rid }}/${{ matrix.lib_name }}"
+          if [ "$RUNNER_OS" = "Windows" ] && grep -a -i -qE '(MSVCP|VCRUNTIME)140[_0-9]*\.dll' "$LIB"; then
+            echo "::error::${{ matrix.lib_name }} needs the Visual C++ redistributable"
+            exit 1
+          fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            readelf -d "$LIB" | grep NEEDED
+            if readelf -d "$LIB" | grep -q 'libstdc++'; then
+              echo "::error::libstdc++ is not linked statically"
+              exit 1
+            fi
+            NEWEST=$(objdump -T "$LIB" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)
+            echo "newest glibc symbol: $NEWEST"
+            if [ "$(printf '%s\nGLIBC_2.35\n' "$NEWEST" | sort -V | tail -1)" != "GLIBC_2.35" ]; then
+              echo "::error::${{ matrix.lib_name }} needs $NEWEST"
+              exit 1
+            fi
+          fi
+
       # ── VST3 SDK sample plugins the API tests load (MIT, built here) ──────
       - name: Build test plugins
         if: matrix.api_tests
         shell: bash
         run: |
           ARCH_ARGS=""
+          ROOT="$(pwd -W 2>/dev/null || pwd)"
           if [ "$RUNNER_OS" = "Windows" ]; then ARCH_ARGS="-A x64"; fi
           cmake -S .deps/vst3sdk -B OwnVST3Native/build-plugins $ARCH_ARGS \
             -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
             -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF \
             -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF \
             -DSMTG_RUN_VST_VALIDATOR=OFF \
-            -DSMTG_CREATE_PLUGIN_LINK=OFF
+            -DSMTG_CREATE_PLUGIN_LINK=OFF \
+            -DCMAKE_PROJECT_vstsdk_INCLUDE="$ROOT/OwnVST3Native/tests/HostProbe/hostprobe.cmake"
           cmake --build OwnVST3Native/build-plugins --config ${{ env.BUILD_TYPE }} --parallel \
-            --target adelay again-sample-accurate mda-vst3 sync-delay legacy-midicc-out utf16-name
+            --target adelay again-sample-accurate mda-vst3 sync-delay legacy-midicc-out utf16-name hostprobe
+
+      # ── Every thread at once: audio, parameters, state, restarts, unloading ─
+      - name: Stress test
+        if: matrix.api_tests
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          EXE=$(find OwnVST3Native/build -name 'ownvst3_stress*' -type f \( -name '*.exe' -o ! -name '*.*' \) | head -1)
+          "$EXE" OwnVST3Native/build-plugins/VST3/${{ env.BUILD_TYPE }}/hostprobe.vst3 10
 
       - name: Setup .NET
         if: matrix.api_tests
