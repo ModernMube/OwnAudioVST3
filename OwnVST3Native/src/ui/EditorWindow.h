@@ -13,6 +13,8 @@ public:
         std::function<void(int, int)> resized;
 
         std::function<void()> closeRequested;
+
+        std::function<void()> scaleChanged;     // moved to a monitor with another dpi
     };
 
     // owner: HWND / NSWindow / X11 Window, or null
@@ -30,6 +32,10 @@ public:
     virtual bool   isVisible() const = 0;
 
     virtual double scaleFactor() const = 0;
+
+    // Out of sight with the plugin view still in it. Only macOS needs this, for AudioUnits
+    virtual void hide() {}
+    virtual void setOwner(void* owner) { (void)owner; }
 
     // AppKit keeps unretained pointers into the plugin view, drop them first
     virtual void prepareForViewRemoval() {}

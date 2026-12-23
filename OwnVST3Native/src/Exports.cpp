@@ -2,8 +2,11 @@
 
 #include "core/PluginInstance.h"
 #include "scan/Scanner.h"
+#include "ui/IdleTicker.h"
+#include "ui/UiThread.h"
 #include "../include/ownvst3_exports.h"
 
+#include <mutex>
 #include <new>
 
 OWNVST3_API bool OwnPlugin_ScanStart(int formatMask)
@@ -278,9 +281,33 @@ OWNVST3_API void OwnPlugin_DetachEditor(VST3PluginHandle handle)
         static_cast<PluginInstance*>(handle)->detachEditor();
 }
 
+// The library's own timer does this wherever there is a UI loop
 OWNVST3_API void VST3Plugin_ProcessIdle(VST3PluginHandle handle)
 {
     (void)handle;
+    if (UiThread::available()) return;
+
+    static std::mutex busy;
+    std::unique_lock<std::mutex> lock(busy, std::try_to_lock);
+    if (lock) IdleTicker::tick();
+}
+
+OWNVST3_API int OwnPlugin_PollEvents(VST3PluginHandle handle, HostEventC* events, int max)
+{
+    if (!handle) return 0;
+    return static_cast<PluginInstance*>(handle)->pollEvents(events, max);
+}
+
+OWNVST3_API bool OwnPlugin_SetParameterAt(VST3PluginHandle handle, int index, double value, int sampleOffset)
+{
+    if (!handle) return false;
+    return static_cast<PluginInstance*>(handle)->setParameterAt(index, value, sampleOffset);
+}
+
+OWNVST3_API int OwnPlugin_ReadMidiOutput(VST3PluginHandle handle, MidiEventC* events, int max)
+{
+    if (!handle) return 0;
+    return static_cast<PluginInstance*>(handle)->readMidiOutput(events, max);
 }
 
 OWNVST3_API bool VST3Plugin_GetState(VST3PluginHandle handle,

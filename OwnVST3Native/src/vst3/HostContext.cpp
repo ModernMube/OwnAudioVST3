@@ -55,6 +55,13 @@ tresult PLUGIN_API ComponentHandler::restartComponent(int32 flags)
     return kResultOk;
 }
 
+tresult PLUGIN_API ComponentHandler::setDirty(TBool state)
+{
+    auto* o = _owner.load(std::memory_order_acquire);
+    if (o && state) o->stateDirty();
+    return kResultOk;
+}
+
 tresult PLUGIN_API ComponentHandler::queryInterface(const TUID iid, void** obj)
 {
     if (FUnknownPrivate::iidEqual(iid, IComponentHandler::iid) || FUnknownPrivate::iidEqual(iid, FUnknown::iid))
@@ -202,91 +209,6 @@ tresult PLUGIN_API VectorStream::queryInterface(const TUID iid, void** obj)
     if (FUnknownPrivate::iidEqual(iid, ISizeableStream::iid))
     {
         *obj = static_cast<ISizeableStream*>(this);
-        return kResultOk;
-    }
-    *obj = nullptr;
-    return kNoInterface;
-}
-
-tresult PLUGIN_API FixedParamQueue::getPoint(int32 index, int32& sampleOffset, ParamValue& value)
-{
-    if (index < 0 || index >= _count) return kResultFalse;
-    sampleOffset = _points[index].offset;
-    value        = _points[index].value;
-    return kResultTrue;
-}
-
-tresult PLUGIN_API FixedParamQueue::addPoint(int32 sampleOffset, ParamValue value, int32& index)
-{
-    if (_count > 0 && _points[_count - 1].offset >= sampleOffset)
-    {
-        _points[_count - 1].value = value;
-        index = _count - 1;
-        return kResultTrue;
-    }
-    if (_count == kMaxPoints)
-    {
-        _points[_count - 1] = { sampleOffset, value };
-        index = _count - 1;
-        return kResultTrue;
-    }
-
-    _points[_count] = { sampleOffset, value };
-    index = _count++;
-    return kResultTrue;
-}
-
-tresult PLUGIN_API FixedParamQueue::queryInterface(const TUID iid, void** obj)
-{
-    if (FUnknownPrivate::iidEqual(iid, IParamValueQueue::iid) || FUnknownPrivate::iidEqual(iid, FUnknown::iid))
-    {
-        *obj = static_cast<IParamValueQueue*>(this);
-        return kResultOk;
-    }
-    *obj = nullptr;
-    return kNoInterface;
-}
-
-bool FixedParameterChanges::add(ParamID id, int32 sampleOffset, ParamValue value) noexcept
-{
-    int32 index = 0;
-    auto* q = addParameterData(id, index);
-    if (!q) return false;
-
-    int32 point = 0;
-    q->addPoint(sampleOffset, value, point);
-    return true;
-}
-
-IParamValueQueue* PLUGIN_API FixedParameterChanges::getParameterData(int32 index)
-{
-    return index >= 0 && index < _used ? &_queues[static_cast<size_t>(index)] : nullptr;
-}
-
-IParamValueQueue* PLUGIN_API FixedParameterChanges::addParameterData(const ParamID& id, int32& index)
-{
-    for (int32 i = 0; i < _used; ++i)
-    {
-        if (_queues[static_cast<size_t>(i)].getParameterId() == id)
-        {
-            index = i;
-            return &_queues[static_cast<size_t>(i)];
-        }
-    }
-
-    if (_used >= static_cast<int32>(_queues.size())) return nullptr;
-
-    index = _used;
-    auto& q = _queues[static_cast<size_t>(_used++)];
-    q.reset(id);
-    return &q;
-}
-
-tresult PLUGIN_API FixedParameterChanges::queryInterface(const TUID iid, void** obj)
-{
-    if (FUnknownPrivate::iidEqual(iid, IParameterChanges::iid) || FUnknownPrivate::iidEqual(iid, FUnknown::iid))
-    {
-        *obj = static_cast<IParameterChanges*>(this);
         return kResultOk;
     }
     *obj = nullptr;

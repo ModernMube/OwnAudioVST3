@@ -44,6 +44,22 @@ typedef struct {
     int32_t  sampleOffset;
 } MidiEventC;
 
+/* 2.2: what OwnPlugin_PollEvents hands out */
+typedef struct {
+    int32_t  type;          /* OWNPLUGIN_EVENT_* */
+    int32_t  paramIndex;    /* -1 when it is not about one parameter */
+    double   value;         /* normalised parameter value, or the new latency in samples */
+} HostEventC;
+
+#define OWNPLUGIN_EVENT_GESTURE_BEGIN       1   /* the user grabbed a control in the plugin's editor */
+#define OWNPLUGIN_EVENT_PARAM_EDITED        2
+#define OWNPLUGIN_EVENT_GESTURE_END         3
+#define OWNPLUGIN_EVENT_LATENCY_CHANGED     4
+#define OWNPLUGIN_EVENT_BUSES_CHANGED       5   /* ask for the channel counts again */
+#define OWNPLUGIN_EVENT_PARAMS_CHANGED      6   /* names, count or many values: read the list again */
+#define OWNPLUGIN_EVENT_STATE_DIRTY         7   /* there is something new to save */
+#define OWNPLUGIN_EVENT_EDITOR_CLOSED       8   /* by the user, from the window itself */
+
 #define OWNPLUGIN_FORMAT_VST3       0x01
 #define OWNPLUGIN_FORMAT_AUDIOUNIT  0x02
 #define OWNPLUGIN_FORMAT_ALL        0x7fffffff
@@ -129,6 +145,16 @@ OWNVST3_API void VST3Plugin_ProcessIdle(VST3PluginHandle handle);
 /* 2.1: editor inside a view the app owns (iOS UIView, macOS NSView), UI thread. AudioUnit only for now */
 OWNVST3_API bool OwnPlugin_AttachEditorToView(VST3PluginHandle handle, void* view);
 OWNVST3_API void OwnPlugin_DetachEditor(VST3PluginHandle handle);
+
+/* 2.2: what the plugin has to say, any thread, returns how many were written. Edits and gestures are
+   recorded from the first call on, everything else is never lost */
+OWNVST3_API int OwnPlugin_PollEvents(VST3PluginHandle handle, HostEventC* events, int max);
+
+/* 2.2: automation point inside the next processed block. false when 1024 are waiting already */
+OWNVST3_API bool OwnPlugin_SetParameterAt(VST3PluginHandle handle, int index, double value, int sampleOffset);
+
+/* 2.2: notes and controllers the plugin sent during the last block. Audio thread, after ProcessAudio */
+OWNVST3_API int OwnPlugin_ReadMidiOutput(VST3PluginHandle handle, MidiEventC* events, int max);
 
 /* free the buffer with VST3Plugin_FreeStateData */
 OWNVST3_API bool VST3Plugin_GetState(VST3PluginHandle handle, uint8_t** outData, int* outLength);

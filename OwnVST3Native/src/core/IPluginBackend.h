@@ -1,29 +1,44 @@
 #pragma once
 
+#include "AudioGate.h"
+#include "HostEvents.h"
+#include "MidiBuffer.h"
 #include "../../include/ownvst3_exports.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 struct ParamChange
 {
     int32_t index;
+    int32_t sampleOffset;
     double  value;
 };
 
 struct BlockContext
 {
-    double  sampleRate = 44100.0;
-    double  bpm        = 120.0;
-    bool    playing    = false;
-    int64_t samplePos  = 0;
+    double  sampleRate        = 44100.0;
+    double  bpm               = 120.0;
+    bool    playing           = false;
+    int64_t samplePos         = 0;
+    double  ppq               = 0.0;    // quarter notes, follows tempo changes
+    int64_t continuousSamples = 0;      // runs on while stopped, never rewinds
 };
 
 struct PluginMeta
 {
     std::string name, vendor, version, category;
     int32_t     uniqueId = 0;
+};
+
+// what a backend may ask of whoever owns it. null while scanning
+struct BackendHost
+{
+    AudioGate             gate;
+    HostEvents            events;
+    std::function<void()> reconfigured;     // latency or buses are new. UI thread, gate parked
 };
 
 // one plugin of one format. process() is audio thread: no alloc, no locks
@@ -47,14 +62,16 @@ public:
     virtual bool   parameterInfo(int index, std::string& name, double& defaultValue) = 0;
     virtual double parameterValue(int index) const = 0;
 
-    virtual void setParameterCache(int index, double value) = 0;
+    // any thread. readable right away, the processor gets it with the next block
+    virtual void setParameter(int index, double value) = 0;
 
     virtual int bypassParameter() const { return -1; }
 
-    // out may be null. returns channels written, -1 on failure
-    virtual int process(float* const* in, float* const* out, int numChannels, int numSamples,
+    // params: sample accurate ones, in offset order. out may be null.
+    // returns channels written, -1 on failure
+    virtual int process(float* const* in, int numIn, float* const* out, int numOut, int numSamples,
                         const ParamChange* params, int numParams,
-                        const MidiEventC* midi, int numMidi,
+                        const MidiEventC* midi, int numMidi, MidiOutBuffer& midiOut,
                         const BlockContext& ctx) = 0;
 
     virtual bool hasEditor() const = 0;

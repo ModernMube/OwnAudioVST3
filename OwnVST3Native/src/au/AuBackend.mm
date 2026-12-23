@@ -1,5 +1,7 @@
 #include "AuBackend.h"
+#include "core/AudioBuffers.h"
 #include "core/AuIdentifier.h"
+#include "core/ParamInbox.h"
 #include "core/StateCodec.h"
 #include "scan/CacheXml.h"
 #include "ui/EditorWindow.h"
@@ -13,6 +15,7 @@
 
 #if TARGET_OS_OSX
 #import <Cocoa/Cocoa.h>
+#include <CoreAudio/HostTime.h>
 using PlatformViewController = NSViewController;
 using PlatformView           = NSView;
 #else
@@ -23,10 +26,26 @@ using PlatformView           = UIView;
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <thread>
+#include <unordered_map>
 #include <vector>
+
+// KVO wants an object, this one passes on which key changed
+@interface OwnVst3AuObserver : NSObject
+@property (nonatomic, copy) void (^changed)(NSString* key);
+@end
+
+@implementation OwnVst3AuObserver
+- (void)observeValueForKeyPath:(NSString*)key ofObject:(id)object change:(NSDictionary*)change context:(void*)context
+{
+    (void)object; (void)change; (void)context;
+    if (self.changed) self.changed(key);
+}
+@end
 
 namespace
 {
@@ -37,12 +56,67 @@ namespace
     constexpr AudioComponentInstantiationOptions kInstantiation = 0;
 #endif
 
+    constexpr uint32_t kEchoMs = 200;
+
+    // written before each render, some units read it from their UI as well
     struct HostTime
     {
-        double  sampleRate = 44100.0;
-        double  bpm        = 120.0;
-        bool    playing    = false;
-        int64_t samplePos  = 0;
+        std::atomic<double>  sampleRate { 44100.0 };
+        std::atomic<double>  bpm        { 120.0 };
+        std::atomic<double>  ppq        { 0.0 };
+        std::atomic<bool>    playing    { false };
+        std::atomic<bool>    changed    { false };
+        std::atomic<int64_t> samplePos  { 0 };
+    };
+
+    uint32_t nowMs()
+    {
+        return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    NSArray<NSString*>* observedKeys() { return @[ @"latency", @"parameterTree", @"allParameterValues" ]; }
+
+    // The unit's parameters as they were read. A new list is a new table, the old ones are kept
+    // until unload, so readers need no lock.
+    struct AuParamTable
+    {
+        explicit AuParamTable(NSArray<AUParameter*>* list)
+            : params(list), values(new std::atomic<double>[list.count + 1]),
+              setAt(new std::atomic<uint32_t>[list.count + 1]), inbox(static_cast<int>(list.count))
+        {
+            for (int i = 0; i < count(); ++i) setAt[static_cast<size_t>(i)] = 0;
+        }
+
+        bool sameAs(const AuParamTable& o) const
+        {
+            return addresses == o.addresses && names == o.names && mins == o.mins && maxs == o.maxs;
+        }
+
+        int  count() const noexcept { return inbox.count(); }
+        bool has(int i) const noexcept { return i >= 0 && i < count(); }
+
+        double normalize(int i, AUValue v) const
+        {
+            const double lo = mins[static_cast<size_t>(i)], range = maxs[static_cast<size_t>(i)] - lo;
+            return range > 0 ? std::clamp((v - lo) / range, 0.0, 1.0) : 0.0;
+        }
+        AUValue plain(int i, double v) const
+        {
+            const auto n = static_cast<size_t>(i);
+            return static_cast<AUValue>(mins[n] + v * (static_cast<double>(maxs[n]) - mins[n]));
+        }
+
+        NSArray<AUParameter*>* __strong         params;
+        std::vector<std::string>                names;
+        std::vector<double>                     defaults;
+        std::vector<AUParameterAddress>         addresses;
+        std::vector<AUValue>                    mins, maxs;
+        std::unordered_map<AUParameterAddress, int> byAddress;
+        std::unique_ptr<std::atomic<double>[]>  values;
+        std::unique_ptr<std::atomic<uint32_t>[]> setAt;     // when the host moved it last, ms
+        std::unique_ptr<std::atomic<bool>[]>    touched;    // the user is holding the control
+        ParamInbox                              inbox;
     };
 
     std::string toStd(NSString* s)
@@ -121,7 +195,7 @@ namespace
     class AuBackend final : public IPluginBackend
     {
     public:
-        static std::unique_ptr<AuBackend> load(const std::string& identifier, int subIndex)
+        static std::unique_ptr<AuBackend> load(const std::string& identifier, int subIndex, BackendHost* host)
         {
             AuComponentId id;
             const bool parsed = identifier.rfind("AudioUnit:", 0) == 0
@@ -136,7 +210,7 @@ namespace
             AudioComponentDescription found {};
             AudioComponentGetDescription(comp, &found);
 
-            std::unique_ptr<AuBackend> self(new AuBackend());
+            std::unique_ptr<AuBackend> self(new AuBackend(host));
             self->_au = instantiate(desc, (found.componentFlags & kAudioComponentFlag_IsV3AudioUnit) != 0);
             if (!self->_au) return nullptr;
 
@@ -147,6 +221,7 @@ namespace
                 self->readMeta(comp, id);
                 self->readBuses();
                 self->readParameters();
+                self->startObserving();
 
 #if TARGET_OS_OSX
                 if (@available(macOS 13.0, *)) self->_hasEditor = true;
@@ -164,7 +239,8 @@ namespace
         {
             *_alive = false;
             UiThread::call([this] {
-                closeEditorOnUi();
+                stopObserving();
+                destroyEditorOnUi();
                 detachOnUi();
                 _viewControllerKept = nil;
                 if (_allocated) [_au deallocateRenderResources];
@@ -201,25 +277,37 @@ namespace
 
             _au.maximumFramesToRender = static_cast<AUAudioFrameCount>(maxBlockSize);
 
-            HostTime* host = &_host;
+            HostTime* host = &_time;
             _au.musicalContextBlock = ^BOOL(double* tempo, double* tsNum, NSInteger* tsDen, double* beat,
                                             NSInteger* toNextBeat, double* downbeat) {
-                const double beats = host->sampleRate > 0 ? host->samplePos / host->sampleRate * host->bpm / 60.0 : 0.0;
-                if (tempo)      *tempo      = host->bpm;
+                const double beats = host->ppq, bpm = host->bpm;
+                if (tempo)      *tempo      = bpm;
                 if (tsNum)      *tsNum      = 4;
                 if (tsDen)      *tsDen      = 4;
                 if (beat)       *beat       = beats;
-                if (toNextBeat) *toNextBeat = 0;
+                if (toNextBeat) *toNextBeat = static_cast<NSInteger>(std::lround((std::ceil(beats) - beats) * 60.0 / bpm * host->sampleRate));
                 if (downbeat)   *downbeat   = std::floor(beats / 4.0) * 4.0;
                 return YES;
             };
             _au.transportStateBlock = ^BOOL(AUHostTransportStateFlags* flags, double* pos, double* cycleStart, double* cycleEnd) {
-                if (flags)      *flags      = host->playing ? AUHostTransportStateMoving : static_cast<AUHostTransportStateFlags>(0);
+                if (flags)
+                    *flags = static_cast<AUHostTransportStateFlags>((host->playing ? AUHostTransportStateMoving : 0)
+                                                                  | (host->changed ? AUHostTransportStateChanged : 0));
                 if (pos)        *pos        = static_cast<double>(host->samplePos);
                 if (cycleStart) *cycleStart = 0;
                 if (cycleEnd)   *cycleEnd   = 0;
                 return YES;
             };
+
+            // has to be there before the resources are
+            if (_au.MIDIOutputNames.count > 0)
+            {
+                AuBackend* self = this;
+                _au.MIDIOutputEventBlock = ^OSStatus(AUEventSampleTime when, uint8_t, NSInteger length, const uint8_t* bytes) {
+                    self->collectMidi(when, length, bytes);
+                    return noErr;
+                };
+            }
 
             NSError* error = nil;
             if (![_au allocateRenderResourcesAndReturnError:&error]) return false;
@@ -231,60 +319,88 @@ namespace
 
             allocateBuffers(maxBlockSize);
             _maxBlock = maxBlockSize;
-            _host.sampleRate = sampleRate;
-            _latency = static_cast<int>(std::lround(_au.latency * sampleRate));
+            _time.sampleRate = sampleRate;
+            _latency = latencyNow();
+            rereadParameters();        // ranges may follow the sample rate
             return true;
         }
 
-        int parameterCount() const override { return static_cast<int>(_names.size()); }
+        int parameterCount() const override { return table().count(); }
 
         bool parameterInfo(int index, std::string& name, double& defaultValue) override
         {
-            if (index < 0 || index >= parameterCount()) return false;
-            name         = _names[static_cast<size_t>(index)];
-            defaultValue = _defaults[static_cast<size_t>(index)];
+            const auto& t = table();
+            if (!t.has(index)) return false;
+            name         = t.names[static_cast<size_t>(index)];
+            defaultValue = t.defaults[static_cast<size_t>(index)];
             return true;
         }
 
         double parameterValue(int index) const override
         {
-            if (index < 0 || index >= parameterCount()) return 0.0;
-            return _values[static_cast<size_t>(index)].load(std::memory_order_relaxed);
+            const auto& t = table();
+            return t.has(index) ? t.values[static_cast<size_t>(index)].load(std::memory_order_relaxed) : 0.0;
         }
 
-        void setParameterCache(int index, double value) override
+        void setParameter(int index, double value) override
         {
-            if (index >= 0 && index < parameterCount())
-                _values[static_cast<size_t>(index)].store(value, std::memory_order_relaxed);
+            auto* t = &table();
+            if (!t->has(index)) return;
+
+            const auto address = t->addresses[static_cast<size_t>(index)];
+            for (;;)
+            {
+                t->values[static_cast<size_t>(index)].store(value, std::memory_order_relaxed);
+                t->setAt[static_cast<size_t>(index)].store(nowMs(), std::memory_order_relaxed);
+                t->inbox.set(index, value);
+
+                // the list was read again meanwhile, and nobody looks into the old one any more
+                auto* now = &table();
+                if (now == t) return;
+                t = now;
+                const auto it = t->byAddress.find(address);
+                if (it == t->byAddress.end()) return;
+                index = it->second;
+            }
         }
 
-        int process(float* const* in, float* const* out, int numChannels, int numSamples,
+        int process(float* const* in, int numIn, float* const* out, int numOut, int numSamples,
                     const ParamChange* params, int numParams, const MidiEventC* midi, int numMidi,
-                    const BlockContext& ctx) override
+                    MidiOutBuffer& midiOut, const BlockContext& ctx) override
         {
             if (!_allocated || !_renderBlock || numSamples > _maxBlock) return -1;
 
-            _host.bpm       = ctx.bpm;
-            _host.playing   = ctx.playing;
-            _host.samplePos = ctx.samplePos;
+            _started.fetch_add(1, std::memory_order_acq_rel);
+
+            _time.changed   = _time.playing != ctx.playing;
+            _time.bpm       = ctx.bpm;
+            _time.playing   = ctx.playing;
+            _time.samplePos = ctx.samplePos;
+            _time.ppq       = ctx.ppq;
 
             const size_t bytes = sizeof(float) * static_cast<size_t>(numSamples);
 
             for (int c = 0; c < _totalIn; ++c)
             {
                 float* dst = _inPtrs[static_cast<size_t>(c)];
-                if (c < numChannels && in && in[c]) std::memcpy(dst, in[c], bytes);
-                else                                std::memset(dst, 0, bytes);
+                if (c < numIn && in && in[c]) std::memcpy(dst, in[c], bytes);
+                else                          std::memset(dst, 0, bytes);
             }
 
             if (_scheduleParam)
             {
+                auto& t = table();
+                auto send = [&](int i, int offset, double v) {
+                    _scheduleParam(AUEventSampleTimeImmediate + offset, 0, t.addresses[static_cast<size_t>(i)], t.plain(i, v));
+                };
+                t.inbox.drain([&](int i, double v) { send(i, 0, v); });
+
                 for (int i = 0; i < numParams; ++i)
                 {
-                    const auto idx = static_cast<size_t>(params[i].index);
-                    if (params[i].index < 0 || idx >= _addresses.size()) continue;
-                    const AUValue v = static_cast<AUValue>(_mins[idx] + params[i].value * (_maxs[idx] - _mins[idx]));
-                    _scheduleParam(AUEventSampleTimeImmediate, 0, _addresses[idx], v);
+                    if (!t.has(params[i].index)) continue;
+                    send(params[i].index, params[i].sampleOffset, params[i].value);
+                    t.values[static_cast<size_t>(params[i].index)].store(params[i].value, std::memory_order_relaxed);
+                    t.setAt[static_cast<size_t>(params[i].index)].store(nowMs(), std::memory_order_relaxed);
                 }
             }
 
@@ -301,15 +417,23 @@ namespace
                 }
             }
 
+            _midiOut    = &midiOut;
+            _midiFrames = numSamples;
+
             AudioTimeStamp ts {};
             ts.mSampleTime = static_cast<Float64>(_renderPos);
             ts.mFlags      = kAudioTimeStampSampleTimeValid;
+#if TARGET_OS_OSX
+            ts.mHostTime   = AudioGetCurrentHostTime();
+            ts.mFlags     |= kAudioTimeStampHostTimeValid;
+#endif
 
             size_t channel = 0;
             for (size_t b = 0; b < _outLists.size(); ++b)
             {
                 auto* abl = reinterpret_cast<AudioBufferList*>(_outLists[b].data());
                 const size_t first = channel;
+                if (b > 0 && first >= static_cast<size_t>(numOut)) break;      // outputs nobody listens to
 
                 for (UInt32 i = 0; i < abl->mNumberBuffers; ++i, ++channel)
                 {
@@ -330,8 +454,10 @@ namespace
                 }
             }
             _renderPos += numSamples;
+            _midiOut = nullptr;
+            _finished.fetch_add(1, std::memory_order_release);
 
-            const int written = std::min(numChannels, _totalOut);
+            const int written = std::min<int>(numOut, _totalOut);
             if (out)
                 for (int c = 0; c < written; ++c)
                     if (out[c]) std::memcpy(out[c], _outPtrs[static_cast<size_t>(c)], bytes);
@@ -374,7 +500,7 @@ namespace
             bool ok = false;
             UiThread::call([&] {
 #if TARGET_OS_OSX
-                if (_window)
+                if (_window && _editorOpen)
                 {
                     _window->contentSize(width, height);
                     ok = width > 0 && height > 0;
@@ -401,6 +527,7 @@ namespace
 
             UiThread::call([&] {
                 detachOnUi();
+                destroyEditorOnUi();        // the one view there is moves over
 
                 _embedParent = (__bridge PlatformView*)parentView;
                 _attached.store(true, std::memory_order_release);
@@ -422,6 +549,7 @@ namespace
         {
             bool ok = false;
             UiThread::call([&] {
+                flushParameters();
                 NSDictionary* state = _au.fullState;
                 if (!state) return;
 
@@ -448,6 +576,7 @@ namespace
                 id plist = [NSPropertyListSerialization propertyListWithData:blob options:NSPropertyListImmutable format:nil error:nil];
                 if (![plist isKindOfClass:[NSDictionary class]]) return;
 
+                table().inbox.clear();      // set before, so it belongs to the state being replaced
                 _au.fullState = plist;
                 refreshValues();
                 ok = true;
@@ -456,7 +585,215 @@ namespace
         }
 
     private:
-        AuBackend() = default;
+        explicit AuBackend(BackendHost* host) : _host(host) {}
+
+        AuParamTable& table() const noexcept { return *_table.load(std::memory_order_acquire); }
+
+        int latencyNow() const { return static_cast<int>(std::lround(_au.latency * _time.sampleRate)); }
+
+        // What was set since the last block goes in directly, and a block under way may still finish
+        void flushParameters()
+        {
+            auto& t = table();
+            t.inbox.drain([&](int i, double v) { apply(t, i, t.plain(i, v)); });
+
+            for (int i = 0; i < 100 && _started.load(std::memory_order_acquire) != _finished.load(std::memory_order_acquire); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        void apply(AuParamTable& t, int i, AUValue v)
+        {
+            const auto n = static_cast<size_t>(i);
+            if (_v2) AudioUnitSetParameter(_v2, static_cast<AudioUnitParameterID>(t.addresses[n]), kAudioUnitScope_Global, 0, v, 0);
+            else     [t.params[n] setValue:v originator:_paramToken];
+        }
+
+        // several messages may come in one go, sysex always alone
+        void collectMidi(AUEventSampleTime when, NSInteger length, const uint8_t* bytes)
+        {
+            auto* out = _midiOut;
+            if (!out || !bytes) return;
+
+            // absolute, or "immediate" plus an offset
+            const int64_t offset = when - (when >= _renderPos ? _renderPos : AUEventSampleTimeImmediate);
+            const auto at = static_cast<int32_t>(std::clamp<int64_t>(offset, 0, _midiFrames - 1));
+
+            for (NSInteger i = 0; i < length;)
+            {
+                const uint8_t status = bytes[i];
+                if (status < 0x80 || status >= 0xF0) return;
+
+                const NSInteger size = (status & 0xE0) == 0xC0 ? 2 : 3;
+                if (i + size > length) return;
+
+                MidiEventC e {};
+                e.status       = status;
+                e.data1        = bytes[i + 1];
+                e.data2        = size == 3 ? bytes[i + 2] : 0;
+                e.sampleOffset = at;
+                out->add(e);
+                i += size;
+            }
+        }
+
+        // What the unit's own window changes. v2 units report through the event listener, v3 ones
+        // through their parameter tree.
+        void startObserving()
+        {
+            if (!_host) return;
+            auto alive = _alive;
+
+            _observer = [[OwnVst3AuObserver alloc] init];
+            _observer.changed = ^(NSString* key) {
+                std::string k = toStd(key);
+                UiThread::post([this, alive, k] { if (*alive) onChanged(k); });
+            };
+            for (NSString* key in observedKeys()) [_au addObserver:_observer forKeyPath:key options:0 context:nullptr];
+
+            observeParameters();
+        }
+
+        void stopObserving()
+        {
+            stopObservingParameters();
+            if (_observer)
+                for (NSString* key in observedKeys()) [_au removeObserver:_observer forKeyPath:key];
+            _observer = nil;
+        }
+
+        void observeParameters()
+        {
+            if (!_host) return;
+            auto alive = _alive;
+
+            if (!_v2)
+            {
+                _tree = _au.parameterTree;
+                _paramToken = [_tree tokenByAddingParameterAutomationObserver:^(NSInteger n, const AUParameterAutomationEvent* events) {
+                    if (!*alive) return;
+                    for (NSInteger i = 0; i < n; ++i)
+                    {
+                        const auto type = events[i].eventType;
+                        onEdited(events[i].address, events[i].value,
+                                 type == AUParameterAutomationEventTypeTouch   ? OWNPLUGIN_EVENT_GESTURE_BEGIN
+                               : type == AUParameterAutomationEventTypeRelease ? OWNPLUGIN_EVENT_GESTURE_END : OWNPLUGIN_EVENT_PARAM_EDITED);
+                    }
+                }];
+                return;
+            }
+
+            AUEventListenerCreateWithDispatchQueue(&_listener, 1.0f / 30, 1.0f / 60, dispatch_get_main_queue(),
+                ^(void*, const AudioUnitEvent* e, UInt64, AudioUnitParameterValue value) {
+                    if (!*alive) return;
+                    if (e->mEventType == kAudioUnitEvent_PropertyChange)
+                    {
+                        // later, it may well replace the listener we are being called from
+                        const char* what = e->mArgument.mProperty.mPropertyID == kAudioUnitProperty_Latency ? "latency" : "parameterTree";
+                        UiThread::post([this, alive, what] { if (*alive) onChanged(what); });
+                        return;
+                    }
+                    onEdited(e->mArgument.mParameter.mParameterID, value,
+                             e->mEventType == kAudioUnitEvent_BeginParameterChangeGesture ? OWNPLUGIN_EVENT_GESTURE_BEGIN
+                           : e->mEventType == kAudioUnitEvent_EndParameterChangeGesture   ? OWNPLUGIN_EVENT_GESTURE_END : OWNPLUGIN_EVENT_PARAM_EDITED);
+                });
+            if (!_listener) return;
+
+            AudioUnitEvent e {};
+            for (AUParameterAddress address : table().addresses)
+            {
+                if (address > UINT32_MAX) continue;
+                e.mArgument.mParameter = { _v2, static_cast<AudioUnitParameterID>(address), kAudioUnitScope_Global, 0 };
+                for (auto type : { kAudioUnitEvent_ParameterValueChange, kAudioUnitEvent_BeginParameterChangeGesture, kAudioUnitEvent_EndParameterChangeGesture })
+                {
+                    e.mEventType = type;
+                    AUEventListenerAddEventType(_listener, nullptr, &e);
+                }
+            }
+            e.mEventType = kAudioUnitEvent_PropertyChange;
+            for (AudioUnitPropertyID id : { kAudioUnitProperty_Latency, kAudioUnitProperty_ParameterList })
+            {
+                e.mArgument.mProperty = { _v2, id, kAudioUnitScope_Global, 0 };
+                AUEventListenerAddEventType(_listener, nullptr, &e);
+            }
+        }
+
+        void stopObservingParameters()
+        {
+            if (_listener) AUListenerDispose(_listener);
+            _listener = nullptr;
+            if (_paramToken) [_tree removeParameterObserver:_paramToken];
+            _paramToken = nullptr;
+            _tree = nil;
+        }
+
+        // any thread
+        void onEdited(AUParameterAddress address, AUValue value, int event)
+        {
+            auto& t = table();
+            const auto it = t.byAddress.find(address);
+            if (it == t.byAddress.end()) return;
+
+            const int i = it->second;
+            auto& cached = t.values[static_cast<size_t>(i)];
+
+            auto& held = t.touched[static_cast<size_t>(i)];
+
+            if (event == OWNPLUGIN_EVENT_GESTURE_BEGIN) held = true;
+            if (event == OWNPLUGIN_EVENT_GESTURE_END)   held = false;
+            if (event == OWNPLUGIN_EVENT_PARAM_EDITED)
+            {
+                // Values from the host come back this way too, some of them late. Taken for an edit,
+                // they would fight with the automation that sent them.
+                const double v = t.normalize(i, value);
+                const bool echo = !held && (t.inbox.test(i) || nowMs() - t.setAt[static_cast<size_t>(i)] < kEchoMs);
+                if (echo || std::abs(v - cached.load(std::memory_order_relaxed)) < 1e-6) return;
+                cached.store(v, std::memory_order_relaxed);
+            }
+            _host->events.edit(event, i, cached.load(std::memory_order_relaxed));
+        }
+
+        // UI thread
+        void onChanged(const std::string& what)
+        {
+            if (what == "latency")
+            {
+                const int now = latencyNow();
+                if (!_allocated || now == _latency) return;
+                {
+                    AudioGate::Parked parked(_host->gate);
+                    _latency = now;
+                    if (_host->reconfigured) _host->reconfigured();
+                }
+                _host->events.raise(OWNPLUGIN_EVENT_LATENCY_CHANGED);
+                return;
+            }
+
+            if (what == "parameterTree")
+            {
+                rereadParameters();
+                return;
+            }
+
+            refreshValues();
+            _host->events.raise(OWNPLUGIN_EVENT_PARAMS_CHANGED);
+        }
+
+        // Also announced with nothing new in it, and starting over would drop edits on their way
+        void rereadParameters()
+        {
+            if (!_host) return;
+
+            auto next = makeTable();
+            if (next->sameAs(table()) && (_v2 || _tree == _au.parameterTree)) return;
+
+            stopObservingParameters();
+            {
+                AudioGate::Parked parked(_host->gate);
+                useTable(std::move(next));
+            }
+            observeParameters();
+            _host->events.raise(OWNPLUGIN_EVENT_PARAMS_CHANGED);
+        }
 
         void readMeta(AudioComponent comp, const AuComponentId& id)
         {
@@ -520,84 +857,90 @@ namespace
             for (NSUInteger i = 0; i < ins.count; ++i)  _inChannels.push_back(static_cast<int>(ins[i].format.channelCount));
             for (NSUInteger i = 0; i < outs.count; ++i) _outChannels.push_back(static_cast<int>(outs[i].format.channelCount));
 
-            _totalIn = 0;
-            _totalOut = 0;
-            for (int c : _inChannels)  _totalIn += c;
-            for (int c : _outChannels) _totalOut += c;
+            int in = 0, out = 0;
+            for (int c : _inChannels)  in += c;
+            for (int c : _outChannels) out += c;
+            _totalIn  = in;
+            _totalOut = out;
         }
 
-        void readParameters()
+        void readParameters() { useTable(makeTable()); }
+
+        std::unique_ptr<AuParamTable> makeTable()
         {
-            NSArray<AUParameter*>* all = _au.parameterTree.allParameters;
-
-            _params    = all ?: @[];
-            _names.clear();
-            _defaults.clear();
-            _addresses.clear();
-            _mins.clear();
-            _maxs.clear();
-
             _v2 = nullptr;
             if (@available(macOS 11.0, iOS 14.0, *))
                 if ([_au isKindOfClass:[AUAudioUnitV2Bridge class]]) _v2 = ((AUAudioUnitV2Bridge*)_au).audioUnit;
 
-            for (AUParameter* p in _params)
+            auto next = std::make_unique<AuParamTable>(_au.parameterTree.allParameters ?: @[]);
+            int i = 0;
+
+            for (AUParameter* p in next->params)
             {
-                _names.push_back(toStd(p.displayName));
-                _addresses.push_back(p.address);
+                next->names.push_back(toStd(p.displayName));
+                next->addresses.push_back(p.address);
+                next->byAddress.emplace(p.address, i);
 
                 AudioUnitParameterInfo info {};
                 UInt32 size = sizeof(info);
-                if (_v2 && AudioUnitGetProperty(_v2, kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global,
-                                                static_cast<AudioUnitElement>(p.address), &info, &size) == noErr)
-                {
-                    _mins.push_back(info.minValue);
-                    _maxs.push_back(info.maxValue);
-                    _defaults.push_back(normalize(_names.size() - 1, info.defaultValue));
-                }
-                else
-                {
-                    _mins.push_back(p.minValue);
-                    _maxs.push_back(p.maxValue);
-                    _defaults.push_back(normalize(_names.size() - 1, p.value));
-                }
+                const bool v2 = _v2 && AudioUnitGetProperty(_v2, kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global,
+                                                            static_cast<AudioUnitElement>(p.address), &info, &size) == noErr;
+                next->mins.push_back(v2 ? info.minValue : p.minValue);
+                next->maxs.push_back(v2 ? info.maxValue : p.maxValue);
+                next->defaults.push_back(next->normalize(i, v2 ? info.defaultValue : p.value));
+                next->values[static_cast<size_t>(i)].store(next->normalize(i, valueOf(*next, i)), std::memory_order_relaxed);
+                ++i;
             }
 
-            _values.reset(new std::atomic<double>[_names.size()]);
-            refreshValues();
+            next->touched.reset(new std::atomic<bool>[next->names.size() + 1]);
+            for (int k = 0; k < next->count(); ++k) next->touched[static_cast<size_t>(k)] = false;
+            return next;
+        }
+
+        void useTable(std::unique_ptr<AuParamTable> next)
+        {
+            // what the unit has not seen yet moves over
+            if (auto* old = _table.load(std::memory_order_acquire))
+                old->inbox.drain([&](int k, double v) {
+                    const auto it = next->byAddress.find(old->addresses[static_cast<size_t>(k)]);
+                    if (it == next->byAddress.end()) return;
+                    next->values[static_cast<size_t>(it->second)].store(v, std::memory_order_relaxed);
+                    next->inbox.set(it->second, v);
+                });
+
+            _table.store(next.get(), std::memory_order_release);
+            _tables.push_back(std::move(next));
+        }
+
+        AUValue valueOf(const AuParamTable& t, int i) const
+        {
+            const auto n = static_cast<size_t>(i);
+            AudioUnitParameterValue v = 0;
+            if (_v2 && AudioUnitGetParameter(_v2, static_cast<AudioUnitParameterID>(t.addresses[n]), kAudioUnitScope_Global, 0, &v) == noErr)
+                return v;
+            return t.params[n].value;
         }
 
         void refreshValues()
         {
-            NSUInteger i = 0;
-            for (AUParameter* p in _params)
+            auto& t = table();
+            for (int i = 0; i < t.count(); ++i)
             {
-                if (i >= _names.size()) break;
-
-                AudioUnitParameterValue v = p.value;
-                if (_v2) AudioUnitGetParameter(_v2, static_cast<AudioUnitParameterID>(_addresses[i]), kAudioUnitScope_Global, 0, &v);
-
-                _values[i].store(normalize(i, v), std::memory_order_relaxed);
-                ++i;
+                auto& cached = t.values[static_cast<size_t>(i)];
+                double seen = cached.load(std::memory_order_relaxed);
+                const double now = t.normalize(i, valueOf(t, i));
+                if (!t.inbox.test(i)) cached.compare_exchange_strong(seen, now, std::memory_order_relaxed);
             }
-        }
-
-        double normalize(size_t i, AUValue v) const
-        {
-            const double range = static_cast<double>(_maxs[i]) - _mins[i];
-            return range > 0 ? std::clamp((v - _mins[i]) / range, 0.0, 1.0) : 0.0;
         }
 
         void allocateBuffers(int maxBlock)
         {
-            const size_t frames = static_cast<size_t>(maxBlock);
-
-            _inScratch.assign(static_cast<size_t>(_totalIn) * frames, 0.0f);
-            _outScratch.assign(static_cast<size_t>(_totalOut) * frames, 0.0f);
-            _inPtrs.resize(static_cast<size_t>(_totalIn));
-            _outPtrs.resize(static_cast<size_t>(_totalOut));
-            for (int c = 0; c < _totalIn; ++c)  _inPtrs[static_cast<size_t>(c)]  = _inScratch.data() + static_cast<size_t>(c) * frames;
-            for (int c = 0; c < _totalOut; ++c) _outPtrs[static_cast<size_t>(c)] = _outScratch.data() + static_cast<size_t>(c) * frames;
+            const int ins = _totalIn, outs = _totalOut;
+            _scratch.allocate(ins + outs, maxBlock);
+            _inPtrs.resize(static_cast<size_t>(ins));
+            _outPtrs.resize(static_cast<size_t>(outs));
+            for (int c = 0; c < ins; ++c)  _inPtrs[static_cast<size_t>(c)]  = _scratch.channel(c);
+            for (int c = 0; c < outs; ++c) _outPtrs[static_cast<size_t>(c)] = _scratch.channel(ins + c);
 
             _inFirst.assign(_inChannels.size(), 0);
             for (size_t b = 1; b < _inChannels.size(); ++b) _inFirst[b] = _inFirst[b - 1] + _inChannels[b - 1];
@@ -695,13 +1038,19 @@ namespace
 #if TARGET_OS_OSX
         bool openEditorOnUi(void* owner)
         {
-            if (_window) { _window->show(); return true; }
+            if (_window)
+            {
+                if (!_editorOpen.exchange(true, std::memory_order_acq_rel)) _window->setOwner(owner);
+                _window->show();
+                return true;
+            }
             if (!_hasEditor) return false;
 
             auto alive = _alive;
             EditorWindow::Callbacks cb;
             cb.closeRequested = [this, alive] {
                 _editorOpen.store(false, std::memory_order_release);
+                if (_host) _host->events.raise(OWNPLUGIN_EVENT_EDITOR_CLOSED);
                 UiThread::post([this, alive] { if (*alive) closeEditorOnUi(); });
             };
 
@@ -740,7 +1089,16 @@ namespace
             _window->show();
         }
 
+        // Closed means hidden: a v2 unit's view lets go of the unit when it leaves its window, and
+        // Apple's own ones take the process down when they are shown again after that.
         void closeEditorOnUi()
+        {
+            if (!_window || !_viewController) { destroyEditorOnUi(); return; }
+            _editorOpen.store(false, std::memory_order_release);
+            _window->hide();
+        }
+
+        void destroyEditorOnUi()
         {
             ++_editorGeneration;
             _editorOpen.store(false, std::memory_order_release);
@@ -751,35 +1109,42 @@ namespace
         }
 #else
         void closeEditorOnUi() {}
+        void destroyEditorOnUi() {}
 #endif
+
+        BackendHost* const _host;
 
         AUAudioUnit* _au = nil;
         std::string  _identifier;
         PluginMeta   _meta;
         uint32_t     _type      = 0;
         bool         _hasEditor = false;
-        int          _latency   = 0;
+        std::atomic<int> _latency { 0 };
 
         std::vector<int> _inChannels, _outChannels, _inFirst;
-        int _totalIn = 0, _totalOut = 0;
+        std::atomic<int> _totalIn { 0 }, _totalOut { 0 };
 
-        NSArray<AUParameter*>*               _params = nil;
-        AudioUnit                            _v2     = nullptr;
-        std::vector<std::string>             _names;
-        std::vector<double>                  _defaults;
-        std::vector<AUParameterAddress>      _addresses;
-        std::vector<AUValue>                 _mins, _maxs;
-        std::unique_ptr<std::atomic<double>[]> _values;
+        AudioUnit                                  _v2 = nullptr;
+        std::vector<std::unique_ptr<AuParamTable>> _tables;
+        std::atomic<AuParamTable*>                 _table { nullptr };
+
+        OwnVst3AuObserver*       _observer   = nil;
+        AUParameterTree*         _tree       = nil;
+        AUParameterObserverToken _paramToken = nullptr;
+        AUEventListenerRef       _listener   = nullptr;
 
         bool                       _allocated = false;
         int                        _maxBlock  = 0;
         int64_t                    _renderPos = 0;
-        HostTime                   _host;
+        HostTime                   _time;
+        std::atomic<uint32_t>      _started { 0 }, _finished { 0 };
+        MidiOutBuffer*             _midiOut    = nullptr;
+        int                        _midiFrames = 0;
         AURenderBlock              _renderBlock   = nil;
         AUScheduleParameterBlock   _scheduleParam = nil;
         AUScheduleMIDIEventBlock   _scheduleMidi  = nil;
         AURenderPullInputBlock     _pullInput     = nil;
-        std::vector<float>         _inScratch, _outScratch;
+        ChannelBuffers             _scratch;
         std::vector<float*>        _inPtrs, _outPtrs;
         std::vector<std::vector<uint8_t>> _outLists;
 
@@ -799,7 +1164,7 @@ namespace
     };
 }
 
-std::unique_ptr<IPluginBackend> ownvst3_createAuBackend(const std::string& identifier, int subIndex)
+std::unique_ptr<IPluginBackend> ownvst3_createAuBackend(const std::string& identifier, int subIndex, BackendHost* host)
 {
-    return AuBackend::load(identifier, subIndex);
+    return AuBackend::load(identifier, subIndex, host);
 }

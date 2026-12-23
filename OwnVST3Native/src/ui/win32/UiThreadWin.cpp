@@ -4,7 +4,6 @@
 #include <ole2.h>
 
 #include <atomic>
-#include <condition_variable>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -25,21 +24,22 @@ namespace
 
     struct Task
     {
-        std::function<void()>   fn;
-        std::mutex              mutex;
-        std::condition_variable done;
-        bool                    finished = false;
-        bool                    waited   = false;
+        std::function<void()> fn;
+        HANDLE                done = nullptr;       // set: somebody waits, and deletes it
     };
+
+    // access violations included. The waiter gets its answer whatever the plugin did
+    bool survives(const std::function<void()>& fn)
+    {
+        return UiThread::guarded([](void* f) { (*static_cast<const std::function<void()>*>(f))(); },
+                                 const_cast<std::function<void()>*>(&fn));
+    }
 
     void runTask(Task* t)
     {
-        t->fn();
-        if (!t->waited) { delete t; return; }
-
-        std::lock_guard<std::mutex> lock(t->mutex);
-        t->finished = true;
-        t->done.notify_one();
+        survives(t->fn);
+        if (t->done) SetEvent(t->done);
+        else         delete t;
     }
 
     LRESULT CALLBACK sinkProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -57,7 +57,7 @@ namespace
                 auto it = s_timers.find(static_cast<UINT_PTR>(wp));
                 if (it != s_timers.end()) fn = it->second;
             }
-            if (fn) fn();
+            if (fn) survives(fn);
             return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -148,23 +148,22 @@ namespace UiThread
 
     void call(const std::function<void()>& fn)
     {
-        if (isCurrent()) { fn(); return; }
+        if (isCurrent()) { survives(fn); return; }
 
-        auto* t = new Task;
-        t->fn     = fn;
-        t->waited = true;
+        Task t { fn, CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+        if (!t.done) return;
 
-        if (!PostMessageW(s_sink, WM_OWN_TASK, 0, reinterpret_cast<LPARAM>(t)))
+        if (PostMessageW(s_sink, WM_OWN_TASK, 0, reinterpret_cast<LPARAM>(&t)))
         {
-            delete t;
-            return;
+            // An editor owned by a window of this thread sends it messages while it is created.
+            // Those have to be answered here, or both threads wait for each other.
+            while (MsgWaitForMultipleObjects(1, &t.done, FALSE, INFINITE, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1)
+            {
+                MSG msg;
+                PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            }
         }
-
-        {
-            std::unique_lock<std::mutex> lock(t->mutex);
-            t->done.wait(lock, [t] { return t->finished; });
-        }
-        delete t;
+        CloseHandle(t.done);
     }
 
     void post(std::function<void()> fn)

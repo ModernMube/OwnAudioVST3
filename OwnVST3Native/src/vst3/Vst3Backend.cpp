@@ -8,8 +8,10 @@
 #include "public.sdk/source/vst/utility/stringconvert.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <thread>
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
@@ -24,8 +26,6 @@ namespace
     const FIDString kPlatformType = kPlatformTypeX11EmbedWindowID;
 #endif
 
-    constexpr int kIdleIntervalMs = 30;
-
     template <typename T>
     IPtr<T> queryAs(FUnknown* obj)
     {
@@ -35,6 +35,14 @@ namespace
         return nullptr;
     }
 
+    constexpr int     kSettleTicks  = 10;
+    constexpr int64_t kEngineIdleMs = 100;      // no block for this long: nobody is processing
+
+    int64_t nowMs()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
     int busChannels(IComponent* c, BusDirection dir, int32 index)
     {
         BusInfo info {};
@@ -42,9 +50,32 @@ namespace
     }
 }
 
-std::unique_ptr<Vst3Backend> Vst3Backend::load(const std::string& path, int subIndex)
+Vst3ParamTable::Vst3ParamTable(std::vector<Param> list)
+    : params(std::move(list)), values(new std::atomic<double>[params.size() + 1]),
+      toProcessor(count()), toController(count())
 {
-    std::unique_ptr<Vst3Backend> self(new Vst3Backend());
+    idToIndex.reserve(params.size());
+    for (int i = 0; i < count(); ++i)
+    {
+        idToIndex.emplace(idOf(i), i);
+        store(i, 0.0);
+
+        const int32 flags = params[static_cast<size_t>(i)].flags;
+        if (bypassIndex < 0 && (flags & ParameterInfo::kIsBypass))         bypassIndex  = i;
+        if (programIndex < 0 && (flags & ParameterInfo::kIsProgramChange)) programIndex = i;
+    }
+}
+
+int Vst3ParamTable::indexOf(ParamID id) const noexcept
+{
+    const auto it = idToIndex.find(id);
+    return it == idToIndex.end() ? -1 : it->second;
+}
+
+std::unique_ptr<Vst3Backend> Vst3Backend::load(const std::string& path, int subIndex, BackendHost* host)
+{
+    std::unique_ptr<Vst3Backend> self(new Vst3Backend(host));
+    self->readParameters();
     bool ok = false;
 
     struct Ctx { Vst3Backend* self; const std::string* path; int subIndex; bool* ok; };
@@ -143,8 +174,7 @@ bool Vst3Backend::loadOnUi(const std::string& path, int subIndex)
         }
     }
 
-    if (!setupBuses()) return false;
-
+    setupBuses(true);
     readParameters();
     buildMidiMap();
 
@@ -154,13 +184,13 @@ bool Vst3Backend::loadOnUi(const std::string& path, int subIndex)
             _hasEditor = probe->isPlatformTypeSupported(kPlatformType) == kResultTrue;
     }
 
-    _timer = UiThread::startTimer(kIdleIntervalMs, [this] { onIdle(); });
+    _ticker = IdleTicker::add([this] { onIdle(); });
     return true;
 }
 
 void Vst3Backend::unloadOnUi()
 {
-    if (_timer) { UiThread::stopTimer(_timer); _timer = 0; }
+    if (_ticker) { IdleTicker::remove(_ticker); _ticker = 0; }
 
     closeEditorOnUi();
     stopProcessing();
@@ -190,12 +220,13 @@ void Vst3Backend::unloadOnUi()
     _module = nullptr;
 }
 
-bool Vst3Backend::setupBuses()
+// askForStereo: only when loading. After kIoChanged the plugin has said what it wants
+void Vst3Backend::setupBuses(bool askForStereo)
 {
     const int32 numIn  = _component->getBusCount(kAudio, kInput);
     const int32 numOut = _component->getBusCount(kAudio, kOutput);
 
-    if (numIn > 0 || numOut > 0)
+    if (askForStereo && (numIn > 0 || numOut > 0))
     {
         std::vector<SpeakerArrangement> inArr(static_cast<size_t>(numIn)), outArr(static_cast<size_t>(numOut));
         for (int32 i = 0; i < numIn; ++i)  _processor->getBusArrangement(kInput, i, inArr[static_cast<size_t>(i)]);
@@ -217,45 +248,64 @@ bool Vst3Backend::setupBuses()
     const int32 numEvents = _component->getBusCount(kEvent, kInput);
     for (int32 i = 0; i < numEvents; ++i) _component->activateBus(kEvent, kInput, i, i == 0);
 
-    _hasEventInput = numEvents > 0;
-    _mainIn  = numIn  > 0 ? busChannels(_component, kInput, 0)  : 0;
-    _mainOut = numOut > 0 ? busChannels(_component, kOutput, 0) : 0;
-    return true;
+    const int32 numEventsOut = _component->getBusCount(kEvent, kOutput);
+    for (int32 i = 0; i < numEventsOut; ++i) _component->activateBus(kEvent, kOutput, i, i == 0);
+
+    readBuses();
+}
+
+void Vst3Backend::readBuses()
+{
+    _hasEventInput = _component->getBusCount(kEvent, kInput) > 0;
+    _mainIn  = _component->getBusCount(kAudio, kInput)  > 0 ? busChannels(_component, kInput, 0)  : 0;
+    _mainOut = _component->getBusCount(kAudio, kOutput) > 0 ? busChannels(_component, kOutput, 0) : 0;
 }
 
 void Vst3Backend::readParameters()
 {
-    _params.clear();
-    _idToIndex.clear();
-    _bypassIndex = -1;
+    std::vector<Vst3ParamTable::Param> list;
+    int programSteps = 0;
 
     const int32 count = _controller ? _controller->getParameterCount() : 0;
+    list.reserve(static_cast<size_t>(count));
     for (int32 i = 0; i < count; ++i)
     {
         ParameterInfo info {};
         if (_controller->getParameterInfo(i, info) != kResultOk) continue;
 
-        const int index = static_cast<int>(_params.size());
-        _params.push_back({ info.id, StringConvert::convert(info.title), info.defaultNormalizedValue, info.flags });
-        _idToIndex.emplace(info.id, index);
-
-        if (_bypassIndex < 0 && (info.flags & ParameterInfo::kIsBypass)) _bypassIndex = index;
+        list.push_back({ info.id, StringConvert::convert(info.title), info.defaultNormalizedValue, info.flags });
+        if (programSteps == 0 && (info.flags & ParameterInfo::kIsProgramChange)) programSteps = info.stepCount;
     }
 
-    _values.reset(new std::atomic<double>[_params.size()]);
-    _controllerDirty.reset(new std::atomic<bool>[_params.size()]);
-    for (size_t i = 0; i < _params.size(); ++i)
-    {
-        _values[i].store(_controller->getParamNormalized(_params[i].id), std::memory_order_relaxed);
-        _controllerDirty[i].store(false, std::memory_order_relaxed);
-    }
+    auto next = std::make_unique<Vst3ParamTable>(std::move(list));
+    next->programSteps = programSteps;
+    for (int i = 0; i < next->count(); ++i) next->store(i, _controller->getParamNormalized(next->idOf(i)));
+
+    // what the processor has not seen yet moves over
+    if (auto* old = _table.load(std::memory_order_acquire))
+        old->toProcessor.drain([&](int i, double v) {
+            const int now = next->indexOf(old->idOf(i));
+            if (now >= 0) next->toProcessor.set(now, v);
+        });
+
+    _inChanges.resize(next->count(), &next->idToIndex);
+    _outChanges.resize(next->count(), &next->idToIndex);
+    _table.store(next.get(), std::memory_order_release);
+    _tables.push_back(std::move(next));
 }
 
+// leaves alone what the host changed and the controller has not heard of yet
 void Vst3Backend::refreshValues()
 {
     if (!_controller) return;
-    for (size_t i = 0; i < _params.size(); ++i)
-        _values[i].store(_controller->getParamNormalized(_params[i].id), std::memory_order_relaxed);
+    auto& t = table();
+    for (int i = 0; i < t.count(); ++i)
+    {
+        double seen = t.value(i);
+        const double now = _controller->getParamNormalized(t.idOf(i));
+        if (!t.toController.test(i))
+            t.values[static_cast<size_t>(i)].compare_exchange_strong(seen, now, std::memory_order_relaxed);
+    }
 }
 
 void Vst3Backend::buildMidiMap()
@@ -284,6 +334,64 @@ void Vst3Backend::stopProcessing()
     _active     = false;
 }
 
+// Latency is only valid after setActive(true). Plugins like to announce it from in there as well,
+// and what they announced is just what gets read here.
+bool Vst3Backend::startProcessing()
+{
+    if (_component->setActive(true) != kResultOk) return false;
+    _active = true;
+
+    _processor->setProcessing(true);
+    _processing = true;
+
+    _restartFlags.fetch_and(~static_cast<int32>(kLatencyChanged), std::memory_order_acq_rel);
+    _latency.store(static_cast<int>(_processor->getLatencySamples()), std::memory_order_relaxed);
+    return true;
+}
+
+// Bus 0 gets real channels. The inactive ones share a single channel per direction: a multi-out
+// sampler with 32 stereo outputs would otherwise cost megabytes nobody ever listens to.
+void Vst3Backend::allocate(int maxBlockSize)
+{
+    const int32 numIn  = _component->getBusCount(kAudio, kInput);
+    const int32 numOut = _component->getBusCount(kAudio, kOutput);
+
+    size_t pointers = 0;
+    auto read = [&](std::vector<AudioBusBuffers>& buses, BusDirection dir, int32 count) {
+        buses.assign(static_cast<size_t>(count), AudioBusBuffers {});
+        for (int32 i = 0; i < count; ++i)
+        {
+            auto& bus = buses[static_cast<size_t>(i)];
+            bus.numChannels = busChannels(_component, dir, i);
+            pointers += static_cast<size_t>(bus.numChannels);
+        }
+    };
+    read(_inBuses, kInput, numIn);
+    read(_outBuses, kOutput, numOut);
+
+    const int mainIn  = _inBuses.empty()  ? 0 : _inBuses[0].numChannels;
+    const int mainOut = _outBuses.empty() ? 0 : _outBuses[0].numChannels;
+
+    _scratch.allocate(mainIn + mainOut + 2, maxBlockSize);
+    _channelPtrs.assign(pointers, nullptr);
+    _idleIn = _scratch.channel(mainIn + mainOut);
+    float* const idleOut = _scratch.channel(mainIn + mainOut + 1);
+
+    size_t next = 0;
+    auto bind = [&](std::vector<AudioBusBuffers>& buses, int firstChannel, float* idle) {
+        for (size_t b = 0; b < buses.size(); ++b)
+        {
+            buses[b].channelBuffers32 = _channelPtrs.data() + next;
+            for (int32 c = 0; c < buses[b].numChannels; ++c)
+                _channelPtrs[next++] = b == 0 ? _scratch.channel(firstChannel + c) : idle;
+        }
+    };
+    bind(_inBuses, 0, _idleIn);
+    bind(_outBuses, mainIn, idleOut);
+
+    _maxBlock = maxBlockSize;
+}
+
 bool Vst3Backend::prepare(double sampleRate, int maxBlockSize)
 {
     bool ok = false;
@@ -297,42 +405,11 @@ bool Vst3Backend::prepare(double sampleRate, int maxBlockSize)
         setup.maxSamplesPerBlock = maxBlockSize;
         setup.sampleRate         = sampleRate;
         if (_processor->setupProcessing(setup) != kResultOk) return;
+        _sampleRate = sampleRate;
 
-        const int32 numIn  = _component->getBusCount(kAudio, kInput);
-        const int32 numOut = _component->getBusCount(kAudio, kOutput);
-
-        size_t channels = 0;
-        _inBuses.assign(static_cast<size_t>(numIn), AudioBusBuffers {});
-        _outBuses.assign(static_cast<size_t>(numOut), AudioBusBuffers {});
-        for (int32 i = 0; i < numIn; ++i)  { _inBuses[static_cast<size_t>(i)].numChannels  = busChannels(_component, kInput, i);  channels += static_cast<size_t>(_inBuses[static_cast<size_t>(i)].numChannels); }
-        for (int32 i = 0; i < numOut; ++i) { _outBuses[static_cast<size_t>(i)].numChannels = busChannels(_component, kOutput, i); channels += static_cast<size_t>(_outBuses[static_cast<size_t>(i)].numChannels); }
-
-        _scratch.assign(channels * static_cast<size_t>(maxBlockSize), 0.0f);
-        _channelPtrs.assign(channels, nullptr);
-
-        size_t next = 0;
-        auto bind = [&](AudioBusBuffers& bus) {
-            bus.channelBuffers32 = _channelPtrs.data() + next;
-            for (int32 c = 0; c < bus.numChannels; ++c, ++next)
-                _channelPtrs[next] = _scratch.data() + next * static_cast<size_t>(maxBlockSize);
-        };
-        for (auto& b : _inBuses)  bind(b);
-        for (auto& b : _outBuses) bind(b);
-
-        const int capacity = static_cast<int>(_params.size()) + 16;
-        _inChanges.resize(capacity);
-        _outChanges.resize(capacity);
-        _events.setMaxSize(1024);
-        _maxBlock = maxBlockSize;
-
-        if (_component->setActive(true) != kResultOk) return;
-        _active = true;
-
-        _processor->setProcessing(true);
-        _processing = true;
-
-        _latency.store(static_cast<int>(_processor->getLatencySamples()), std::memory_order_relaxed);
-        ok = true;
+        readBuses();
+        allocate(maxBlockSize);
+        ok = startProcessing();
     });
 
     return ok;
@@ -340,72 +417,90 @@ bool Vst3Backend::prepare(double sampleRate, int maxBlockSize)
 
 bool Vst3Backend::parameterInfo(int index, std::string& name, double& defaultValue)
 {
-    if (index < 0 || index >= static_cast<int>(_params.size())) return false;
-    name         = _params[static_cast<size_t>(index)].name;
-    defaultValue = _params[static_cast<size_t>(index)].defaultValue;
+    const auto& t = table();
+    if (!t.has(index)) return false;
+    name         = t.params[static_cast<size_t>(index)].name;
+    defaultValue = t.params[static_cast<size_t>(index)].defaultValue;
     return true;
 }
 
 double Vst3Backend::parameterValue(int index) const
 {
-    if (index < 0 || index >= static_cast<int>(_params.size())) return 0.0;
-    return _values[static_cast<size_t>(index)].load(std::memory_order_relaxed);
+    const auto& t = table();
+    return t.has(index) ? t.value(index) : 0.0;
 }
 
-void Vst3Backend::setParameterCache(int index, double value)
+void Vst3Backend::setParameter(int index, double value)
 {
-    if (index < 0 || index >= static_cast<int>(_params.size())) return;
-    _values[static_cast<size_t>(index)].store(value, std::memory_order_relaxed);
-    _controllerDirty[static_cast<size_t>(index)].store(true, std::memory_order_release);
-    _anyDirty.store(true, std::memory_order_release);
+    auto* t = &table();
+    if (!t->has(index)) return;
+
+    const ParamID id = t->idOf(index);
+    for (;;)
+    {
+        t->store(index, value);
+        t->toProcessor.set(index, value);
+        t->toController.mark(index);
+
+        // the list was read again meanwhile, and nobody looks into the old one any more
+        auto* now = &table();
+        if (now == t) return;
+        t = now;
+        index = t->indexOf(id);
+        if (index < 0) return;
+    }
 }
 
-int Vst3Backend::indexOf(ParamID id) const
-{
-    const auto it = _idToIndex.find(id);
-    return it == _idToIndex.end() ? -1 : it->second;
-}
-
-int Vst3Backend::process(float* const* in, float* const* out, int numChannels, int numSamples,
+int Vst3Backend::process(float* const* in, int numIn, float* const* out, int numOut, int numSamples,
                          const ParamChange* params, int numParams, const MidiEventC* midi, int numMidi,
-                         const BlockContext& block)
+                         MidiOutBuffer& midiOut, const BlockContext& block)
 {
     if (!_processing || numSamples > _maxBlock) return -1;
 
+    _started.fetch_add(1, std::memory_order_acq_rel);
+    auto& t = table();
     const size_t bytes = sizeof(float) * static_cast<size_t>(numSamples);
 
     for (size_t b = 0; b < _inBuses.size(); ++b)
     {
         auto& bus = _inBuses[b];
-        bus.silenceFlags = 0;
+        bus.silenceFlags = b == 0 ? 0 : ~uint64(0);
+        if (b > 0) continue;
+
         for (int32 c = 0; c < bus.numChannels; ++c)
         {
             float* dst = bus.channelBuffers32[c];
-            if (b == 0 && c < numChannels && in && in[c]) std::memcpy(dst, in[c], bytes);
-            else                                          std::memset(dst, 0, bytes);
+            const bool given = in && c < numIn && in[c];
+            if (given) std::memcpy(dst, in[c], bytes);
+            else       std::memset(dst, 0, bytes);
+            if (c < 64 && (!given || audio::isSilent(dst, numSamples))) bus.silenceFlags |= uint64(1) << c;
         }
-        if (b > 0) bus.silenceFlags = ~uint64(0);
     }
-    for (auto& bus : _outBuses)
+    if (_inBuses.size() > 1) std::memset(_idleIn, 0, bytes);
+
+    for (size_t b = 0; b < _outBuses.size(); ++b)
     {
-        bus.silenceFlags = 0;
-        for (int32 c = 0; c < bus.numChannels; ++c) std::memset(bus.channelBuffers32[c], 0, bytes);
+        _outBuses[b].silenceFlags = 0;
+        if (b > 0) continue;
+        for (int32 c = 0; c < _outBuses[0].numChannels; ++c) std::memset(_outBuses[0].channelBuffers32[c], 0, bytes);
     }
 
     _inChanges.clear();
     _outChanges.clear();
     _events.clear();
+    _outEvents.clear();
+
+    t.toProcessor.drain([&](int i, double v) { _inChanges.add(t.idOf(i), i, 0, v); });
+
+    auto timed = [&](int i, ParamID id, int32 offset, double v) {
+        _inChanges.add(id, i, offset, v);
+        if (i < 0) return;
+        t.store(i, v);
+        t.toController.mark(i);
+    };
 
     for (int i = 0; i < numParams; ++i)
-    {
-        const int idx = params[i].index;
-        if (idx >= 0 && idx < static_cast<int>(_params.size()))
-            _inChanges.add(_params[static_cast<size_t>(idx)].id, 0, params[i].value);
-    }
-
-    ParamChange edit;
-    while (_editQueue.tryDequeue(edit))
-        _inChanges.add(_params[static_cast<size_t>(edit.index)].id, 0, edit.value);
+        if (t.has(params[i].index)) timed(params[i].index, t.idOf(params[i].index), params[i].sampleOffset, params[i].value);
 
     for (int i = 0; i < numMidi; ++i)
     {
@@ -415,15 +510,15 @@ int Vst3Backend::process(float* const* in, float* const* out, int numChannels, i
         switch (ownvst3_convertMidi(midi[i], numSamples, _midiMap, ev, pid, value))
         {
             case MidiConversion::Event:
-                if (_hasEventInput) _events.addEvent(ev);
+                if (acceptsMidi()) _events.addEvent(ev);
                 break;
             case MidiConversion::Parameter:
-            {
-                _inChanges.add(pid, ev.sampleOffset, value);
-                const int idx = indexOf(pid);
-                if (idx >= 0) _values[static_cast<size_t>(idx)].store(value, std::memory_order_relaxed);
+                timed(t.indexOf(pid), pid, ev.sampleOffset, value);
                 break;
-            }
+            case MidiConversion::Program:
+                if (t.programIndex >= 0 && t.programSteps > 0)
+                    timed(t.programIndex, t.idOf(t.programIndex), ev.sampleOffset, std::min(1.0, value / t.programSteps));
+                break;
             default:
                 break;
         }
@@ -436,12 +531,12 @@ int Vst3Backend::process(float* const* in, float* const* out, int numChannels, i
     if (block.playing) ctx.state |= ProcessContext::kPlaying;
     ctx.sampleRate             = block.sampleRate;
     ctx.projectTimeSamples     = block.samplePos;
-    ctx.continousTimeSamples   = block.samplePos;
+    ctx.continousTimeSamples   = block.continuousSamples;
     ctx.tempo                  = block.bpm;
     ctx.timeSigNumerator       = 4;
     ctx.timeSigDenominator     = 4;
-    ctx.projectTimeMusic       = block.sampleRate > 0 ? (block.samplePos / block.sampleRate) * (block.bpm / 60.0) : 0.0;
-    ctx.barPositionMusic       = std::floor(ctx.projectTimeMusic / 4.0) * 4.0;
+    ctx.projectTimeMusic       = block.ppq;
+    ctx.barPositionMusic       = std::floor(block.ppq / 4.0) * 4.0;
 
     ProcessData data {};
     data.processMode            = kRealtime;
@@ -453,28 +548,26 @@ int Vst3Backend::process(float* const* in, float* const* out, int numChannels, i
     data.outputs                = _outBuses.empty() ? nullptr : _outBuses.data();
     data.inputParameterChanges  = &_inChanges;
     data.outputParameterChanges = &_outChanges;
-    data.inputEvents            = _hasEventInput ? &_events : nullptr;
+    data.inputEvents            = &_events;
+    data.outputEvents           = &_outEvents;
     data.processContext         = &ctx;
 
     _processor->process(data);
+    collectOutputParameters();
 
-    for (int32 i = 0; i < _outChanges.getParameterCount(); ++i)
+    _lastBlock.store(nowMs(), std::memory_order_relaxed);
+    _blocks.fetch_add(1, std::memory_order_release);
+
+    for (int32 i = 0; i < _outEvents.getEventCount(); ++i)
     {
-        auto* q = _outChanges.getParameterData(i);
-        const int idx = q ? indexOf(q->getParameterId()) : -1;
-        int32 offset;
-        ParamValue value;
-        if (idx >= 0 && q->getPoint(q->getPointCount() - 1, offset, value) == kResultTrue)
-        {
-            _values[static_cast<size_t>(idx)].store(value, std::memory_order_relaxed);
-            _controllerDirty[static_cast<size_t>(idx)].store(true, std::memory_order_release);
-            _anyDirty.store(true, std::memory_order_release);
-        }
+        MidiEventC m;
+        const Event* e = _outEvents.getEventByIndex(i);
+        if (e && ownvst3_convertToMidi(*e, m)) midiOut.add(m);
     }
 
     if (_outBuses.empty()) return 0;
 
-    const int written = std::min(numChannels, static_cast<int>(_outBuses[0].numChannels));
+    const int written = std::min(numOut, static_cast<int>(_outBuses[0].numChannels));
     if (out)
         for (int c = 0; c < written; ++c)
             if (out[c]) std::memcpy(out[c], _outBuses[0].channelBuffers32[c], bytes);
@@ -482,13 +575,42 @@ int Vst3Backend::process(float* const* in, float* const* out, int numChannels, i
     return written;
 }
 
+void Vst3Backend::collectOutputParameters()
+{
+    auto& t = table();
+    for (int32 i = 0; i < _outChanges.getParameterCount(); ++i)
+    {
+        auto& q = _outChanges.queue(i);
+        int32 offset;
+        ParamValue value;
+        if (q.paramIndex() < 0 || q.getPoint(q.getPointCount() - 1, offset, value) != kResultTrue) continue;
+
+        t.store(q.paramIndex(), value);
+        t.toController.mark(q.paramIndex());
+    }
+}
+
+void Vst3Backend::beginEdit(ParamID id)
+{
+    const int i = table().indexOf(id);
+    if (_host && i >= 0) _host->events.edit(OWNPLUGIN_EVENT_GESTURE_BEGIN, i, table().value(i));
+}
+
 void Vst3Backend::performEdit(ParamID id, ParamValue value)
 {
-    const int idx = indexOf(id);
-    if (idx < 0) return;
+    auto& t = table();
+    const int i = t.indexOf(id);
+    if (i < 0) return;
 
-    _values[static_cast<size_t>(idx)].store(value, std::memory_order_relaxed);
-    _editQueue.tryEnqueue(ParamChange { idx, value });
+    t.store(i, value);
+    t.toProcessor.set(i, value);
+    if (_host) _host->events.edit(OWNPLUGIN_EVENT_PARAM_EDITED, i, value);
+}
+
+void Vst3Backend::endEdit(ParamID id)
+{
+    const int i = table().indexOf(id);
+    if (_host && i >= 0) _host->events.edit(OWNPLUGIN_EVENT_GESTURE_END, i, table().value(i));
 }
 
 void Vst3Backend::restartComponent(int32 flags)
@@ -496,23 +618,119 @@ void Vst3Backend::restartComponent(int32 flags)
     _restartFlags.fetch_or(flags, std::memory_order_acq_rel);
 }
 
+void Vst3Backend::stateDirty()
+{
+    if (_host) _host->events.raise(OWNPLUGIN_EVENT_STATE_DIRTY);
+}
+
 void Vst3Backend::onIdle()
 {
-    if (_anyDirty.exchange(false, std::memory_order_acq_rel) && _controller)
+    if (_inIdle) return;        // a plugin with a message loop of its own in there
+    _inIdle = true;
+
+    if (_controller)
     {
-        for (size_t i = 0; i < _params.size(); ++i)
-            if (_controllerDirty[i].exchange(false, std::memory_order_acq_rel))
-                _controller->setParamNormalized(_params[i].id, _values[i].load(std::memory_order_relaxed));
+        auto& t = table();
+        t.toController.drain([&](int i) { _controller->setParamNormalized(t.idOf(i), t.value(i)); });
     }
 
-    const int32 flags = _restartFlags.exchange(0, std::memory_order_acq_rel);
-    if (flags & kLatencyChanged && _processor)
-        _latency.store(static_cast<int>(_processor->getLatencySamples()), std::memory_order_relaxed);
-    if (flags & (kParamValuesChanged | kReloadComponent))
-        refreshValues();
+    if (_settling > 0) --_settling;
+    if (const int32 flags = _restartFlags.exchange(0, std::memory_order_acq_rel)) serveRestart(flags);
 
     if (_closePending.exchange(false, std::memory_order_acq_rel))
         closeEditorOnUi();
+
+    _inIdle = false;
+}
+
+// The spec wants the plugin deactivated for a new latency or bus layout, both read after that.
+void Vst3Backend::serveRestart(int32 flags)
+{
+    constexpr int32 kBuses = kReloadComponent | kIoChanged;
+    constexpr int32 kList  = kReloadComponent | kParamTitlesChanged;
+    constexpr int32 kMidi  = kList | kMidiCCAssignmentChanged;
+
+    const int latency = latencySamples(), in = inputChannels(), out = outputChannels();
+
+    // answering a restart with the same request, over and over: only a real change counts then
+    auto echo = [&] {
+        return _settling > 0
+            && static_cast<int>(_processor->getLatencySamples()) == latency
+            && (_component->getBusCount(kAudio, kInput)  > 0 ? busChannels(_component, kInput, 0)  : 0) == in
+            && (_component->getBusCount(kAudio, kOutput) > 0 ? busChannels(_component, kOutput, 0) : 0) == out;
+    };
+    const bool cycle = _active && (flags & (kBuses | kLatencyChanged)) && !echo();
+
+    if (cycle || (flags & kMidi))
+    {
+        std::unique_ptr<AudioGate::Parked> parked;
+        if (_host) parked = std::make_unique<AudioGate::Parked>(_host->gate);
+
+        if (cycle)
+        {
+            stopProcessing();
+            if (flags & kBuses)
+            {
+                setupBuses(false);
+                allocate(_maxBlock);
+            }
+            startProcessing();
+            _settling = kSettleTicks;
+        }
+        if (flags & kList) readParameters();
+        if (flags & kMidi) buildMidiMap();
+        if (cycle && _host && _host->reconfigured) _host->reconfigured();
+    }
+    if (!_active && (flags & kBuses)) readBuses();
+    if (flags & (kParamValuesChanged | kReloadComponent)) refreshValues();
+
+    if (!_host) return;
+    if (latencySamples() != latency)                        _host->events.raise(OWNPLUGIN_EVENT_LATENCY_CHANGED);
+    if (inputChannels() != in || outputChannels() != out)   _host->events.raise(OWNPLUGIN_EVENT_BUSES_CHANGED);
+    if (flags & (kList | kParamValuesChanged))              _host->events.raise(OWNPLUGIN_EVENT_PARAMS_CHANGED);
+}
+
+// The processor has to know every value before its state is worth saving. A running engine brings
+// them along by itself, otherwise they go in with an empty block, the flush of the spec.
+void Vst3Backend::flushParameters()
+{
+    auto& t = table();
+    if (!_processing) return;
+
+    if (nowMs() - _lastBlock.load(std::memory_order_relaxed) < kEngineIdleMs)
+    {
+        const int64_t until = nowMs() + kEngineIdleMs;
+        auto wait = [until](auto&& pending) {
+            while (pending() && nowMs() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+        wait([&] { return t.toProcessor.pending(); });
+        wait([&] { return _started.load(std::memory_order_acquire) != _blocks.load(std::memory_order_acquire); });
+    }
+    if (!t.toProcessor.pending()) return;
+
+    std::unique_ptr<AudioGate::Parked> parked;
+    if (_host) parked = std::make_unique<AudioGate::Parked>(_host->gate);
+
+    _inChanges.clear();
+    _outChanges.clear();
+    _events.clear();
+    _outEvents.clear();
+    t.toProcessor.drain([&](int i, double v) { _inChanges.add(t.idOf(i), i, 0, v); });
+
+    ProcessContext ctx {};
+    ctx.sampleRate = _sampleRate;
+
+    ProcessData data {};
+    data.processMode            = kRealtime;
+    data.symbolicSampleSize     = kSample32;
+    data.inputParameterChanges  = &_inChanges;
+    data.outputParameterChanges = &_outChanges;
+    data.inputEvents            = &_events;
+    data.outputEvents           = &_outEvents;
+    data.processContext         = &ctx;
+    _processor->process(data);
+
+    collectOutputParameters();
 }
 
 bool Vst3Backend::openEditor(void* ownerWindow)
@@ -545,7 +763,9 @@ void Vst3Backend::openEditorOnUi(void* owner, bool& ok)
     cb.closeRequested = [this] {
         _editorOpen.store(false, std::memory_order_release);
         _closePending.store(true, std::memory_order_release);
+        if (_host) _host->events.raise(OWNPLUGIN_EVENT_EDITOR_CLOSED);
     };
+    cb.scaleChanged   = [this] { applyContentScale(); };
 
     _window = EditorWindow::create(_meta.name, rect.getWidth(), rect.getHeight(),
                                    _view->canResize() == kResultTrue, owner, std::move(cb));
@@ -557,10 +777,7 @@ void Vst3Backend::openEditorOnUi(void* owner, bool& ok)
     }
     _attached = true;
 
-#if !defined(__APPLE__)
-    if (auto scale = queryAs<IPlugViewContentScaleSupport>(_view))
-        scale->setContentScaleFactor(static_cast<IPlugViewContentScaleSupport::ScaleFactor>(_window->scaleFactor()));
-#endif
+    applyContentScale();
 
     if (_view->getSize(&rect) == kResultOk && rect.getWidth() > 0 && rect.getHeight() > 0)
     {
@@ -573,6 +790,15 @@ void Vst3Backend::openEditorOnUi(void* owner, bool& ok)
     _window->show();
     _editorOpen.store(true, std::memory_order_release);
     ok = true;
+}
+
+void Vst3Backend::applyContentScale()
+{
+#if !defined(__APPLE__)
+    if (!_window || !_attached) return;
+    if (auto scale = queryAs<IPlugViewContentScaleSupport>(_view))
+        scale->setContentScaleFactor(static_cast<IPlugViewContentScaleSupport::ScaleFactor>(_window->scaleFactor()));
+#endif
 }
 
 void Vst3Backend::closeEditor()
@@ -668,6 +894,7 @@ bool Vst3Backend::getState(std::vector<uint8_t>& out)
 
     UiThread::call([&] {
         if (!_component) return;
+        flushParameters();
 
         StateCodec::Vst3State state;
 
@@ -702,9 +929,13 @@ bool Vst3Backend::setState(const uint8_t* data, size_t size)
     UiThread::call([&] {
         if (!_component) return;
 
+        // anything set before belongs to the state that is being replaced
+        auto forgetPending = [this] { table().toProcessor.clear(); table().toController.clear(); };
+
         StateCodec::Vst3State state;
         if (StateCodec::readVst3(data, size, state))
         {
+            forgetPending();
             if (state.hasComponent)
             {
                 VectorStream cs(state.component.data(), state.component.size());
@@ -724,6 +955,7 @@ bool Vst3Backend::setState(const uint8_t* data, size_t size)
         }
         else if (!StateCodec::hasVst3Header(data, size))
         {
+            forgetPending();
             VectorStream cs(data, size);
             _component->setState(&cs);
             if (_controller)
