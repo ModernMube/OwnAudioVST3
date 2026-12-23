@@ -13,10 +13,13 @@ function(ownvst3_add_hostprobe)
     target_compile_features(hostprobe PUBLIC cxx_std_17)
     target_link_libraries(hostprobe PRIVATE sdk)
 
-    smtg_target_setup_options(hostprobe
-        BUNDLE_IDENTIFIER "com.ownaudio.hostprobe"
-        COMPANY_NAME "OwnAudio"
-    )
+    # not smtg_target_setup_options: on Windows that one wants a resource/info.rc next to the sources
+    if(SMTG_MAC)
+        smtg_target_set_bundle(hostprobe
+            BUNDLE_IDENTIFIER "com.ownaudio.hostprobe"
+            COMPANY_NAME "OwnAudio"
+        )
+    endif()
 endfunction()
 
 cmake_language(DEFER CALL ownvst3_add_hostprobe)
