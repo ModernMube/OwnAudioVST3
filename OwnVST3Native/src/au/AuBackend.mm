@@ -57,6 +57,7 @@ namespace
 #endif
 
     constexpr uint32_t kEchoMs = 200;
+    constexpr int64_t  kReleaseMs = 500;
 
     // written before each render, some units read it from their UI as well
     struct HostTime
@@ -75,7 +76,25 @@ namespace
             std::chrono::steady_clock::now().time_since_epoch()).count());
     }
 
-    NSArray<NSString*>* observedKeys() { return @[ @"latency", @"parameterTree", @"allParameterValues" ]; }
+    // A v2 bridge that had its allParameterValues observed is never freed, not even after the observer
+    // is gone. The event listener tells the same about those.
+    NSArray<NSString*>* observedKeys(bool v2)
+    {
+        return v2 ? @[ @"latency", @"parameterTree" ] : @[ @"latency", @"parameterTree", @"allParameterValues" ];
+    }
+
+    // The system's parameter refresher holds a v2 bridge while it works on it. Are we the first to let go,
+    // the bridge is freed over there and waits for its own thread forever, and so does every later unload.
+    void releaseLater(AUAudioUnit* au)
+    {
+        au.musicalContextBlock = nil;       // these point into the backend
+        au.transportStateBlock = nil;
+        if (au.MIDIOutputEventBlock) au.MIDIOutputEventBlock = nil;
+
+        __block AUAudioUnit* kept = au;
+        dispatch_queue_t where = UiThread::available() ? dispatch_get_main_queue() : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kReleaseMs * static_cast<int64_t>(NSEC_PER_MSEC)), where, ^{ kept = nil; });
+    }
 
     // The unit's parameters as they were read. A new list is a new table, the old ones are kept
     // until unload, so readers need no lock.
@@ -244,6 +263,7 @@ namespace
                 detachOnUi();
                 _viewControllerKept = nil;
                 if (_allocated) [_au deallocateRenderResources];
+                if (_v2) releaseLater(_au);
                 _au = nil;
             });
         }
@@ -648,7 +668,8 @@ namespace
                 std::string k = toStd(key);
                 UiThread::post([this, alive, k] { if (*alive) onChanged(k); });
             };
-            for (NSString* key in observedKeys()) [_au addObserver:_observer forKeyPath:key options:0 context:nullptr];
+            _observedKeys = observedKeys(_v2 != nullptr);
+            for (NSString* key in _observedKeys) [_au addObserver:_observer forKeyPath:key options:0 context:nullptr];
 
             observeParameters();
         }
@@ -657,8 +678,9 @@ namespace
         {
             stopObservingParameters();
             if (_observer)
-                for (NSString* key in observedKeys()) [_au removeObserver:_observer forKeyPath:key];
-            _observer = nil;
+                for (NSString* key in _observedKeys) [_au removeObserver:_observer forKeyPath:key];
+            _observer     = nil;
+            _observedKeys = nil;
         }
 
         void observeParameters()
@@ -688,7 +710,9 @@ namespace
                     if (e->mEventType == kAudioUnitEvent_PropertyChange)
                     {
                         // later, it may well replace the listener we are being called from
-                        const char* what = e->mArgument.mProperty.mPropertyID == kAudioUnitProperty_Latency ? "latency" : "parameterTree";
+                        const AudioUnitPropertyID id = e->mArgument.mProperty.mPropertyID;
+                        const char* what = id == kAudioUnitProperty_Latency       ? "latency"
+                                         : id == kAudioUnitProperty_PresentPreset ? "allParameterValues" : "parameterTree";
                         UiThread::post([this, alive, what] { if (*alive) onChanged(what); });
                         return;
                     }
@@ -710,7 +734,7 @@ namespace
                 }
             }
             e.mEventType = kAudioUnitEvent_PropertyChange;
-            for (AudioUnitPropertyID id : { kAudioUnitProperty_Latency, kAudioUnitProperty_ParameterList })
+            for (AudioUnitPropertyID id : { kAudioUnitProperty_Latency, kAudioUnitProperty_ParameterList, kAudioUnitProperty_PresentPreset })
             {
                 e.mArgument.mProperty = { _v2, id, kAudioUnitScope_Global, 0 };
                 AUEventListenerAddEventType(_listener, nullptr, &e);
@@ -1143,6 +1167,7 @@ namespace
         std::atomic<AuParamTable*>                 _table { nullptr };
 
         OwnVst3AuObserver*       _observer   = nil;
+        NSArray<NSString*>*      _observedKeys = nil;
         AUParameterTree*         _tree       = nil;
         AUParameterObserverToken _paramToken = nullptr;
         AUEventListenerRef       _listener   = nullptr;

@@ -2,6 +2,9 @@
 
 ### Fixes
 - **VST3: a second latency change shortly after the first is no longer lost.** When a plugin asked for another latency or bus change within about 300 ms of the previous one, 2.2.0 took it for an echo of the first and dropped it for good: `LatencySamples` and the bypass delay kept the old value and no `LatencyChanged` event came. Such a request now waits until the 300 ms are over and is then always served. A plugin that answers every restart with the same request again is served at growing intervals, so it cannot chop up the audio.
+- **macOS, iOS: an unloaded AudioUnit is freed again.** Since 2.2.0 every classic (v2) AudioUnit stayed in memory after `Dispose`, with all its parameter listeners, so memory grew with each load and loading got slower and slower.
+- **macOS, iOS: unloading an AudioUnit right after it was loaded no longer hangs the application.** Rare, and as old as 2.1: the system could still be reading the unit's parameters. A classic AudioUnit is now freed half a second after `Dispose`.
+- **AudioUnits: a preset the plugin switches to by itself reaches the host.** Parameter values follow and `ParametersChanged` comes; before, only a preset or state set by the host did that.
 
 ## OwnAudioVst 2.2.0 – the host behaves like a DAW
 
